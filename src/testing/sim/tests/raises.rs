@@ -210,7 +210,7 @@ fn only_the_last_window_of_a_raise_is_reported() {
             // Float B2, the window with the keyboard focus, then select a tiled
             // window of app A.
             sim.expect_floating("B2");
-            sim.command(LayoutCommand::ToggleWindowFloating);
+            sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
             sim.run();
             sim.click_window(selected);
             sim.run();
@@ -264,7 +264,7 @@ fn an_activation_after_its_deadline_is_not_quiet() {
     Schedule::each(|schedule| {
         let mut sim = row(schedule, &[("A", &["A1", "A2"]), ("B", &["B1", "B2"])]);
         sim.expect_floating("B2");
-        sim.command(LayoutCommand::ToggleWindowFloating);
+        sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
         sim.run();
         sim.click_window("A2");
         sim.run();
@@ -306,7 +306,7 @@ fn the_user_activating_an_app_after_a_failed_activation_moves_the_selection() {
     Schedule::each(|schedule| {
         let mut sim = row(schedule, &[("A", &["A1", "A2"]), ("B", &["B1", "B2"])]);
         sim.expect_floating("B2");
-        sim.command(LayoutCommand::ToggleWindowFloating);
+        sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
         sim.run();
         sim.click_window("A2");
         sim.run();
@@ -363,7 +363,7 @@ fn a_slow_app_in_a_raise_across_apps_does_not_take_the_focus() {
         Schedule::each(|schedule| {
             let mut sim = row(schedule, &[("A", &["A1"]), ("B", &["B1"]), ("C", &["C1"])]);
             sim.expect_floating("C1");
-            sim.command(LayoutCommand::ToggleWindowFloating);
+            sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
             sim.run();
             sim.click_window("B1");
             sim.run();
