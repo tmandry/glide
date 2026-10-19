@@ -92,7 +92,60 @@ impl<'de> Deserialize<'de> for LayoutCommand {
 /// Where to place a window toggled to floating.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
-pub struct FloatingPlacement {}
+pub struct FloatingPlacement {
+    pub position: FloatingPosition,
+    pub size: FloatingSize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingPosition {
+    /// Where the window last floated.
+    #[default]
+    Last,
+    /// Centered on the screen.
+    Center,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FloatingSize {
+    /// The size the window last floated at.
+    #[default]
+    Last,
+    /// The size of the window's tile.
+    Current,
+    /// A percentage of the screen's width and height, e.g. `"50%"`.
+    #[serde(untagged)]
+    Percent(#[serde(with = "percent")] f64),
+    /// Percentages of the screen's width and height.
+    #[serde(untagged)]
+    Percents {
+        #[serde(with = "percent")]
+        width: f64,
+        #[serde(with = "percent")]
+        height: f64,
+    },
+}
+
+/// Reads and writes a fraction in (0, 1] as a percentage string, e.g. `"50%"`.
+mod percent {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}%", value * 100.0))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        String::deserialize(deserializer)?
+            .strip_suffix('%')
+            .and_then(|number| number.parse::<f64>().ok())
+            .filter(|&percent| percent > 0.0 && percent <= 100.0)
+            .map(|percent| percent / 100.0)
+            .ok_or_else(|| D::Error::custom("expected a percentage above 0% and up to 100%"))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayoutEvent {
@@ -818,11 +871,66 @@ impl LayoutManager {
         EventResponse::default()
     }
 
+    fn floating_frame(
+        &self,
+        wid: WindowId,
+        space: Option<SpaceId>,
+        screen: Option<CGRect>,
+        placement: FloatingPlacement,
+    ) -> Option<CGRect> {
+        let last = self.floating_restore_frame(wid);
+        if placement == FloatingPlacement::default() {
+            return last;
+        }
+        let placed = || {
+            let screen = screen?;
+            let scaled_screen_size = |width: f64, height: f64| {
+                CGSize::new(screen.size.width * width, screen.size.height * height)
+            };
+            let size = match placement.size {
+                FloatingSize::Last => last?.size,
+                FloatingSize::Current => {
+                    let (_, tile) = self
+                        .tree
+                        .calculate_layout(self.try_layout(space?)?, screen, &self.config)
+                        .into_iter()
+                        .find(|(w, _)| *w == wid)?;
+                    tile.size
+                }
+                FloatingSize::Percent(percent) => scaled_screen_size(percent, percent),
+                FloatingSize::Percents { width, height } => scaled_screen_size(width, height),
+            };
+            let size = CGSize::new(
+                size.width.min(screen.size.width),
+                size.height.min(screen.size.height),
+            );
+            let origin = match placement.position {
+                FloatingPosition::Last => {
+                    let origin = last?.origin;
+                    let max = CGPoint::new(
+                        (screen.max().x - size.width).max(screen.min().x),
+                        (screen.max().y - size.height).max(screen.min().y),
+                    );
+                    CGPoint::new(
+                        origin.x.clamp(screen.min().x, max.x),
+                        origin.y.clamp(screen.min().y, max.y),
+                    )
+                }
+                FloatingPosition::Center => {
+                    let center = screen.mid();
+                    CGPoint::new(center.x - size.width / 2.0, center.y - size.height / 2.0)
+                }
+            };
+            Some(CGRect::new(origin, size))
+        };
+        placed().or(last)
+    }
+
     fn toggle_window_floating(
         &mut self,
         space: Option<SpaceId>,
-        _screen: Option<CGRect>,
-        _placement: FloatingPlacement,
+        screen: Option<CGRect>,
+        placement: FloatingPlacement,
     ) -> EventResponse {
         let Some(wid) = self.focused_window else {
             return EventResponse::default();
@@ -832,7 +940,10 @@ impl LayoutManager {
             self.last_floating_focus = None;
             return EventResponse::default();
         }
-        let frame = self.floating_restore_frame(wid);
+        let frame = self.floating_frame(wid, space, screen, placement);
+        if let Some(frame) = frame {
+            self.floating_restore_frames.insert(wid, FloatingRestoreFrame { frame });
+        }
         self.add_floating_window(wid, space);
         self.tree.remove_window(wid);
         self.last_floating_focus = Some(wid);
@@ -2200,6 +2311,184 @@ mod tests {
             ],
             mgr.layout_sorted(space, screen2),
         );
+    }
+
+    #[test]
+    fn floating_window_placement() {
+        use LayoutEvent::*;
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let screen = rect(0, 0, 1000, 800);
+        let float = |size| {
+            let mut mgr = LayoutManager::new_for_test();
+            _ = mgr.handle_event(SpaceExposed(space, screen.size));
+            _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 2)));
+            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
+            let placement = FloatingPlacement {
+                position: FloatingPosition::Center,
+                size,
+            };
+            mgr.handle_command(
+                Some(space),
+                Some(screen),
+                &[],
+                LayoutCommand::ToggleWindowFloating(placement),
+            )
+            .frame_overrides
+        };
+        let wid = WindowId::new(pid, 1);
+
+        let half = FloatingSize::Percent(0.5);
+        assert_eq!(float(half), vec![(wid, rect(250, 200, 500, 400))]);
+        let wide = FloatingSize::Percents { width: 0.8, height: 0.5 };
+        assert_eq!(float(wide), vec![(wid, rect(100, 200, 800, 400))]);
+        // The window's tile is the left half of the screen.
+        assert_eq!(float(FloatingSize::Current), vec![(wid, rect(250, 0, 500, 800))]);
+    }
+
+    #[test]
+    fn floating_window_restores_placed_frame() {
+        use LayoutEvent::*;
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let screen = rect(0, 0, 1000, 800);
+        let wid = WindowId::new(pid, 1);
+        let mut mgr = LayoutManager::new_for_test();
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], wid, false));
+        let mut toggle = |placement| {
+            mgr.handle_command(
+                Some(space),
+                Some(screen),
+                &[],
+                LayoutCommand::ToggleWindowFloating(placement),
+            )
+            .frame_overrides
+        };
+
+        let centered = FloatingPlacement {
+            position: FloatingPosition::Center,
+            size: FloatingSize::Percent(0.5),
+        };
+        toggle(centered);
+        toggle(FloatingPlacement::default());
+        assert_eq!(
+            toggle(FloatingPlacement::default()),
+            vec![(wid, rect(250, 200, 500, 400))]
+        );
+
+        // A larger size at the last position is kept on the screen.
+        toggle(FloatingPlacement::default());
+        let larger = FloatingPlacement {
+            position: FloatingPosition::Last,
+            size: FloatingSize::Percent(0.8),
+        };
+        assert_eq!(toggle(larger), vec![(wid, rect(200, 160, 800, 640))]);
+
+        // Centering keeps the last size.
+        toggle(FloatingPlacement::default());
+        let center_last = FloatingPlacement {
+            position: FloatingPosition::Center,
+            size: FloatingSize::Last,
+        };
+        assert_eq!(toggle(center_last), vec![(wid, rect(100, 80, 800, 640))]);
+    }
+
+    #[test]
+    fn layout_command_ron_round_trip() {
+        let sizes = [
+            FloatingSize::Last,
+            FloatingSize::Current,
+            FloatingSize::Percent(0.5),
+            FloatingSize::Percents { width: 0.8, height: 0.25 },
+        ];
+        let mut commands = vec![
+            LayoutCommand::NextLayout,
+            LayoutCommand::MoveFocus(Direction::Left),
+        ];
+        for position in [FloatingPosition::Last, FloatingPosition::Center] {
+            for size in sizes {
+                commands.push(LayoutCommand::ToggleWindowFloating(FloatingPlacement {
+                    position,
+                    size,
+                }));
+            }
+        }
+        for command in commands {
+            let serialized = ron::ser::to_string(&command).unwrap();
+            let deserialized: LayoutCommand =
+                ron::de::from_str(&serialized).unwrap_or_else(|err| panic!("{serialized}: {err}"));
+            assert_eq!(format!("{command:?}"), format!("{deserialized:?}"));
+        }
+
+        // Traces recorded before ToggleWindowFloating took options.
+        let bare: LayoutCommand = ron::de::from_str("toggle_window_floating").unwrap();
+        assert!(matches!(
+            bare,
+            LayoutCommand::ToggleWindowFloating(placement)
+                if placement == FloatingPlacement::default()
+        ));
+    }
+
+    #[test]
+    fn floating_window_full_size_on_offset_screen() {
+        use LayoutEvent::*;
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let wid = WindowId::new(pid, 1);
+        let screen = CGRect::new(CGPoint::new(1440.1, 0.3), CGSize::new(1920.7, 1080.9));
+        let mut mgr = LayoutManager::new_for_test();
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], wid, false));
+        let mut toggle = |placement| {
+            mgr.handle_command(
+                Some(space),
+                Some(screen),
+                &[],
+                LayoutCommand::ToggleWindowFloating(placement),
+            )
+            .frame_overrides
+        };
+        let centered = FloatingPlacement {
+            position: FloatingPosition::Center,
+            size: FloatingSize::Percent(0.5),
+        };
+        toggle(centered);
+        toggle(FloatingPlacement::default());
+
+        let full = FloatingPlacement {
+            position: FloatingPosition::Last,
+            size: FloatingSize::Percent(1.0),
+        };
+        let frames = toggle(full);
+        let [(_, frame)] = frames[..] else {
+            panic!("unexpected frames {frames:?}");
+        };
+        assert!((frame.origin.x - screen.origin.x).abs() < 1e-6, "{frame:?}");
+        assert!((frame.origin.y - screen.origin.y).abs() < 1e-6, "{frame:?}");
+        assert_eq!(frame.size, screen.size);
+    }
+
+    #[test]
+    fn floating_window_placement_on_disabled_space() {
+        use LayoutEvent::*;
+        let wid = WindowId::new(1, 1);
+        let screen = rect(0, 0, 1000, 800);
+        let mut mgr = LayoutManager::new_for_test();
+        _ = mgr.handle_event(WindowFocused(vec![], wid, false));
+        let centered = FloatingPlacement {
+            position: FloatingPosition::Center,
+            size: FloatingSize::Percent(0.5),
+        };
+        let response = mgr.handle_command(
+            None,
+            Some(screen),
+            &[],
+            LayoutCommand::ToggleWindowFloating(centered),
+        );
+        assert_eq!(response.frame_overrides, vec![(wid, rect(250, 200, 500, 400))]);
     }
 
     #[test]

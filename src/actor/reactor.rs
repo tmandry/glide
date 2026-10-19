@@ -1749,6 +1749,34 @@ pub mod tests {
     }
 
     #[test]
+    fn toggle_window_floating_places_window_on_disabled_space() {
+        use crate::actor::layout::{FloatingPlacement, FloatingPosition, FloatingSize};
+
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let wid = WindowId::new(1, 1);
+        reactor.handle_event(one_screen(None));
+        reactor.handle_events(apps.make_app_with_opts(1, make_windows(1), Some(wid), true));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.send_layout_event(LayoutEvent::WindowFocused(vec![], wid, false));
+
+        let placement = FloatingPlacement {
+            position: FloatingPosition::Center,
+            size: FloatingSize::Percent(0.5),
+        };
+        reactor.handle_event(Event::Command(Command::Layout(
+            LayoutCommand::ToggleWindowFloating(placement),
+        )));
+        let centered = CGRect::new(CGPoint::new(250., 250.), CGSize::new(500., 500.));
+        let requests = apps.requests();
+        assert!(requests.iter().any(|request| {
+            matches!(request, Request::SetWindowFrame(request_wid, frame, _) if *request_wid == wid && *frame == centered)
+        }), "{requests:?}");
+    }
+
+    #[test]
     fn floating_window_restores_its_last_user_frame() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
