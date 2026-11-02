@@ -236,6 +236,7 @@ pub struct Reactor {
     /// One-shot frame targets requested by layout transitions. They are merged
     /// into the next animation alongside the continuously calculated layout.
     pending_frame_overrides: HashMap<WindowId, CGRect>,
+    requested_focus: Option<WindowId>,
     windows: HashMap<WindowId, WindowState>,
     window_server_info: HashMap<WindowServerId, WindowServerInfo>,
     window_ids: HashMap<WindowServerId, WindowId>,
@@ -426,6 +427,7 @@ impl Reactor {
             apps: HashMap::default(),
             layout,
             pending_frame_overrides: HashMap::default(),
+            requested_focus: None,
             windows: HashMap::default(),
             window_ids: HashMap::default(),
             window_server_info: HashMap::default(),
@@ -763,7 +765,7 @@ impl Reactor {
                 }
                 if let Some(main_window) = self.main_window() {
                     let spaces = spaces.iter().copied().flatten().collect();
-                    self.send_layout_event(LayoutEvent::WindowFocused(spaces, main_window));
+                    self.focus_main_window(spaces, main_window);
                 }
                 self.update_active_screen();
                 self.update_visible_windows();
@@ -883,7 +885,7 @@ impl Reactor {
                     // The raise didn't move the focus, so bring the layout
                     // selection back to the window that has it.
                     let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-                    self.send_layout_event(LayoutEvent::WindowFocused(spaces, main_window));
+                    self.focus_main_window(spaces, main_window);
                 }
             }
             Event::RaiseTimeout { sequence_id } => {
@@ -946,7 +948,7 @@ impl Reactor {
         }
         if let Some(raised_window) = raised_window {
             let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-            self.send_layout_event(LayoutEvent::WindowFocused(spaces, raised_window));
+            self.focus_main_window(spaces, raised_window);
             self.update_active_screen();
         }
         if !self.in_drag {
@@ -1108,7 +1110,7 @@ impl Reactor {
         if let Some(main_window) = self.main_window() {
             if main_window.pid == pid {
                 let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-                self.send_layout_event(LayoutEvent::WindowFocused(spaces, main_window));
+                self.focus_main_window(spaces, main_window);
             }
         }
     }
@@ -1175,6 +1177,11 @@ impl Reactor {
         true
     }
 
+    fn focus_main_window(&mut self, spaces: Vec<SpaceId>, wid: WindowId) {
+        let requested = self.requested_focus.take() == Some(wid);
+        self.send_layout_event(LayoutEvent::WindowFocused(spaces, wid, requested));
+    }
+
     fn send_layout_event(&mut self, event: LayoutEvent) {
         self.send_layout_event_with_context(event, ResponseContext::default());
     }
@@ -1229,6 +1236,9 @@ impl Reactor {
                 .push(wid);
         }
 
+        if let Some(wid) = focus_window {
+            self.requested_focus = Some(wid);
+        }
         let focus_window_with_warp = focus_window.map(|wid| {
             let warp = if self.config.settings.mouse_follows_focus && !from_mouse {
                 self.windows.get(&wid).map(|w| w.frame_monotonic.mid())
@@ -1493,7 +1503,7 @@ pub mod tests {
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.handle_event(Event::StartupComplete);
         apps.simulate_until_quiet(&mut reactor);
-        reactor.send_layout_event(LayoutEvent::WindowFocused(vec![space], wid));
+        reactor.send_layout_event(LayoutEvent::WindowFocused(vec![space], wid, false));
 
         // First float restores the frame the window had before it was tiled.
         reactor.handle_event(Event::Command(Command::Layout(ToggleWindowFloating)));
@@ -1553,7 +1563,7 @@ pub mod tests {
         };
         animation.skip_to_end();
         apps.simulate_until_quiet(&mut reactor);
-        reactor.send_layout_event(LayoutEvent::WindowFocused(vec![space], wid));
+        reactor.send_layout_event(LayoutEvent::WindowFocused(vec![space], wid, false));
 
         reactor.handle_event(Event::Command(Command::Layout(ToggleWindowFloating)));
         assert!(
