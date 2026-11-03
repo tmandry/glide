@@ -85,6 +85,7 @@ impl MainWindowTracker {
             | Event::WindowBecameVisible(..)
             | Event::WindowDestroyed(..)
             | Event::WindowFrameChanged(..)
+            | Event::WindowSettled(..)
             | Event::ScreenParametersChanged { .. }
             | Event::SpaceChanged(..)
             | Event::MouseUp

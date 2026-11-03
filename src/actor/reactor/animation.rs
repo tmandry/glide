@@ -49,6 +49,10 @@ struct AnimatedWindow {
 }
 
 impl AnimatedWindow {
+    fn writes_done(&self) {
+        _ = self.handle.send(Request::FrameWritesDone(self.wid, self.txid));
+    }
+
     fn frame_after(&self, frame: u32, total_frames: u32) -> CGRect {
         if frame == 0 {
             return if self.is_focus {
@@ -209,6 +213,7 @@ impl Animation {
             _ = window
                 .handle
                 .send(Request::SetWindowFrame(window.wid, window.finish, window.txid));
+            window.writes_done();
         }
     }
 
@@ -250,6 +255,7 @@ impl Animation {
                 txid: window.txid,
             });
             _ = window.handle.send(Request::EndWindowAnimation(window.wid));
+            window.writes_done();
         }
     }
 
@@ -275,6 +281,7 @@ impl Animation {
     fn end(&self) {
         for window in &self.windows {
             _ = window.handle.send(Request::EndWindowAnimation(window.wid));
+            window.writes_done();
         }
     }
 
@@ -549,10 +556,49 @@ mod tests {
         manager.handle_message(Message::SkipToEnd(second));
 
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         assert!(matches!(requests[0], Request::BeginWindowAnimation(req_wid) if req_wid == wid));
         assert_animation_frame(&requests[1], wid, rect(50.0, 60.0, 10.0, 10.0));
         assert!(matches!(requests[2], Request::EndWindowAnimation(req_wid) if req_wid == wid));
-        assert_set_window_frame(&requests[3], wid, rect(80.0, 90.0, 10.0, 10.0));
+        assert_writes_done(&requests[3], wid);
+        assert_set_window_frame(&requests[4], wid, rect(80.0, 90.0, 10.0, 10.0));
+        assert_writes_done(&requests[5], wid);
+    }
+
+    #[test]
+    fn it_marks_writes_done_after_an_animation_ends() {
+        let (tx, mut rx) = unbounded_channel();
+        let handle = AppThreadHandle::new_for_test(tx);
+        let wid = WindowId::new(1, 1);
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(animation(
+            &handle,
+            wid,
+            rect(0.0, 0.0, 10.0, 10.0),
+            rect(50.0, 60.0, 10.0, 10.0),
+        )));
+        while manager.active.is_some() {
+            manager.tick();
+        }
+
+        let requests = collect_requests(&mut rx);
+        let [.., end, done] = requests.as_slice() else {
+            panic!("too few requests")
+        };
+        assert!(matches!(end, Request::EndWindowAnimation(req_wid) if *req_wid == wid));
+        assert_writes_done(done, wid);
+        let done_count =
+            requests.iter().filter(|r| matches!(r, Request::FrameWritesDone(..))).count();
+        assert_eq!(done_count, 1, "only the final write should be marked done");
+    }
+
+    fn assert_writes_done(request: &Request, wid: WindowId) {
+        match request {
+            Request::FrameWritesDone(req_wid, txid) => {
+                assert_eq!(*req_wid, wid);
+                assert_eq!(*txid, TransactionId::default());
+            }
+            _ => panic!("expected FrameWritesDone, got {request:?}"),
+        }
     }
 }

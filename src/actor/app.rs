@@ -116,6 +116,10 @@ pub enum Request {
     /// marked `Quiet::Yes` automatically.
     Raise(Vec<WindowId>, CancellationToken, u64, Quiet),
 
+    /// Answered with [`Event::WindowSettled`] once the requests before it are
+    /// handled.
+    FrameWritesDone(WindowId, TransactionId),
+
     /// Sent by WindowServer actor when a window is destroyed.
     /// See [`actor::window_server::Event::RegisterWindow`].
     WindowDestroyed(WindowId),
@@ -663,6 +667,9 @@ impl State {
                         RaiseRequest(wids.clone(), token.clone(), sequence_id, quiet),
                     ))
                     .unwrap();
+            }
+            &mut Request::FrameWritesDone(wid, txid) => {
+                self.send_event(Event::WindowSettled(wid, txid));
             }
             &mut Request::WindowDestroyed(wid) => {
                 self.on_window_destroyed(wid);

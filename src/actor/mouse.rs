@@ -32,6 +32,7 @@ pub enum Request {
     EnforceHidden,
     ScreenParametersChanged(Vec<CGRect>, CoordinateConverter),
     ConfigUpdated(Arc<Config>),
+    RecheckHover,
 }
 
 pub struct Mouse {
@@ -107,7 +108,7 @@ impl Mouse {
         this.apply_config();
 
         while let Some((_span, request)) = requests_rx.recv().await {
-            this.on_request(request);
+            this.on_request(request, mtm);
         }
     }
 
@@ -122,7 +123,7 @@ impl Mouse {
         }
     }
 
-    fn on_request(self: &Rc<Self>, request: Request) {
+    fn on_request(self: &Rc<Self>, request: Request, mtm: MainThreadMarker) {
         let mut state = self.state.borrow_mut();
         let config = self.config.borrow();
         match request {
@@ -152,6 +153,21 @@ impl Mouse {
                 *self.config.borrow_mut() = new_config;
                 self.apply_config();
             }
+            Request::RecheckHover => {
+                if config.settings.focus_follows_mouse
+                    && let Some(loc) = event::get_mouse_pos(state.converter)
+                {
+                    state.above_window = None;
+                    self.focus_window_under(&mut state, loc, mtm);
+                }
+            }
+        }
+    }
+
+    fn focus_window_under(&self, state: &mut State, loc: CGPoint, mtm: MainThreadMarker) {
+        if let Some(wsid) = state.track_mouse_move(loc, mtm) {
+            let key_focus_pid = window_server::get_key_focus_pid();
+            self.events_tx.send(Event::MouseMovedOverWindow(wsid, key_focus_pid));
         }
     }
 
@@ -178,10 +194,7 @@ impl Mouse {
                 let loc = event.location();
                 #[cfg(false)]
                 tracing::trace!("Mouse moved {loc:?}");
-                if let Some(wsid) = state.track_mouse_move(loc.to_icrate(), mtm) {
-                    let key_focus_pid = window_server::get_key_focus_pid();
-                    self.events_tx.send(Event::MouseMovedOverWindow(wsid, key_focus_pid));
-                }
+                self.focus_window_under(&mut state, loc.to_icrate(), mtm);
             }
             CGEventType::ScrollWheel => {
                 let delta_y = event

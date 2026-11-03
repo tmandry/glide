@@ -286,6 +286,9 @@ impl Apps {
                         None,
                     ));
                 }
+                Request::FrameWritesDone(wid, txid) => {
+                    events.push(Event::WindowSettled(wid, txid));
+                }
                 Request::Raise(..) => todo!(),
                 Request::WindowDestroyed(..) => todo!(),
             }
