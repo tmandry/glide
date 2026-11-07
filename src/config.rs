@@ -371,6 +371,9 @@ pub struct StatusIconExperimental {
 pub struct GroupBarsExperimental {
     pub style: GroupBarStyle,
     pub mouse: bool,
+    pub show_titles: bool,
+    pub show_icons: bool,
+    pub text_color: Color,
 }
 
 #[derive(PartialConfig!)]
