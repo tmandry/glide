@@ -37,6 +37,8 @@ default_layout_kind = "tree"
 # Visual bars for window groups (tabbed/stacked containers).
 group_bars.enable = true
 group_bars.thickness = 6
+# Space between the bar and the windows in its group (in pixels).
+group_bars.gap = 0
 group_bars.horizontal_placement = "top"
 group_bars.vertical_placement = "right"
 # Group bar colors, as "#RRGGBB" or "#RRGGBBAA" (the last byte is opacity).
