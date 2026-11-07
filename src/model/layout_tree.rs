@@ -259,6 +259,77 @@ impl LayoutTree {
         }
     }
 
+    /// Moves the child of `parent` at index `from` to index `to`, counting
+    /// children in their order after the move. Returns whether anything moved.
+    pub fn move_child(&mut self, parent: NodeId, from: usize, to: usize) -> bool {
+        let map = &self.tree.map;
+        if !map.contains(parent) {
+            return false;
+        }
+        let Some(node) = parent.children(map).nth(from) else {
+            return false;
+        };
+        let others: Vec<_> = parent.children(map).filter(|&c| c != node).collect();
+        let to = to.min(others.len());
+        if to == from {
+            return false;
+        }
+        let is_selection = self.tree.data.selection.last_selection(map, parent) == Some(node);
+        if to == 0 {
+            node.detach(&mut self.tree).insert_before(others[0]);
+        } else {
+            node.detach(&mut self.tree).insert_after(others[to - 1]);
+        }
+        if is_selection {
+            self.tree.data.selection.set_last_selection(&self.tree.map, node);
+        }
+        true
+    }
+
+    /// Moves the tab showing `tab` to the position of the tab showing `onto`,
+    /// in the innermost group that shows the two windows in different tabs.
+    /// Returns whether anything moved.
+    pub fn move_tab(&mut self, layout: LayoutId, tab: WindowId, onto: WindowId) -> bool {
+        match self.tab_move(layout, tab, onto) {
+            Some((group, from, to)) => self.move_child(group, from, to),
+            None => false,
+        }
+    }
+
+    /// Returns whether [`Self::move_tab`] would move anything.
+    pub fn can_move_tab(&self, layout: LayoutId, tab: WindowId, onto: WindowId) -> bool {
+        self.tab_move(layout, tab, onto).is_some()
+    }
+
+    /// The group, and the old and new index of its child, for a `move_tab`.
+    fn tab_move(
+        &self,
+        layout: LayoutId,
+        tab: WindowId,
+        onto: WindowId,
+    ) -> Option<(NodeId, usize, usize)> {
+        let map = &self.tree.map;
+        let tab = self.window_node(layout, tab)?;
+        let onto = self.window_node(layout, onto)?;
+        // The group is the first ancestor the two windows share, and its tabs
+        // are the children the windows are under.
+        let onto_ancestors: Vec<_> = onto.ancestors(map).collect();
+        let mut tab_child = tab;
+        let (group, onto_child) = loop {
+            let parent = tab_child.parent(map)?;
+            if let Some(depth) = onto_ancestors.iter().position(|&n| n == parent) {
+                break (parent, onto_ancestors[depth.checked_sub(1)?]);
+            }
+            tab_child = parent;
+        };
+        if !self.container_kind(group).is_group() {
+            return None;
+        }
+        let index_of = |child| group.children(map).position(|c| c == child);
+        let (from, to) = (index_of(tab_child)?, index_of(onto_child)?);
+        (from != to).then_some((group, from, to))
+    }
+
     #[allow(dead_code)]
     pub fn add_windows_if_missing(
         &mut self,
@@ -1504,6 +1575,85 @@ mod tests {
         assert_eq!(Some(b1), tree.window_node(layout, WindowId::new(2, 1)));
 
         assert!(!tree.move_node(layout, root, Direction::Right));
+    }
+
+    #[test]
+    fn move_child() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Tabbed);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        let b = tree.add_window_under(layout, group, WindowId::new(1, 2));
+        let c = tree.add_window_under(layout, group, WindowId::new(1, 3));
+        tree.select(b);
+
+        assert!(tree.move_child(group, 0, 2));
+        tree.assert_children_are([b, c, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        assert!(tree.move_child(group, 0, 1));
+        tree.assert_children_are([c, b, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        assert!(tree.move_child(group, 2, 0));
+        tree.assert_children_are([a, c, b], group);
+        assert_eq!(b, tree.selection(layout));
+
+        // Out of range indices.
+        assert!(tree.move_child(group, 0, 10));
+        tree.assert_children_are([c, b, a], group);
+        assert!(!tree.move_child(group, 3, 0));
+        assert!(!tree.move_child(group, 1, 1));
+        tree.assert_children_are([c, b, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        // With the group itself selected, it keeps showing the moved child.
+        tree.select(group);
+        assert!(tree.move_child(group, 1, 2));
+        tree.assert_children_are([c, a, b], group);
+        assert_eq!(group, tree.selection(layout));
+        assert_eq!(
+            Some(b),
+            tree.tree.data.selection.last_selection(tree.map(), group)
+        );
+    }
+
+    #[test]
+    fn move_tab() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let wid = |idx| WindowId::new(1, idx);
+        let outer = tree.add_container(root, ContainerKind::Tabbed);
+        let a = tree.add_window_under(layout, outer, wid(1));
+        let inner = tree.add_container(outer, ContainerKind::Stacked);
+        let b = tree.add_window_under(layout, inner, wid(2));
+        let c = tree.add_window_under(layout, inner, wid(3));
+        let d = tree.add_window_under(layout, outer, wid(4));
+        let e = tree.add_window_under(layout, root, wid(5));
+
+        // Windows in the same group move within it.
+        assert!(tree.move_tab(layout, wid(3), wid(2)));
+        tree.assert_children_are([c, b], inner);
+        tree.assert_children_are([a, inner, d], outer);
+
+        // A window in a nested group moves the tab that shows it.
+        assert!(tree.move_tab(layout, wid(2), wid(1)));
+        tree.assert_children_are([inner, a, d], outer);
+        assert!(tree.move_tab(layout, wid(4), wid(3)));
+        tree.assert_children_are([d, inner, a], outer);
+        tree.assert_children_are([c, b], inner);
+
+        // Nothing moves onto itself, between windows that only share a
+        // container that isn't a group, or for a window not in the layout.
+        assert!(tree.can_move_tab(layout, wid(1), wid(4)));
+        assert!(!tree.can_move_tab(layout, wid(1), wid(1)));
+        assert!(!tree.move_tab(layout, wid(1), wid(1)));
+        assert!(!tree.move_tab(layout, wid(1), wid(5)));
+        assert!(!tree.move_tab(layout, wid(1), wid(9)));
+        tree.assert_children_are([outer, e], root);
+        tree.assert_children_are([d, inner, a], outer);
     }
 
     #[test]
