@@ -370,6 +370,7 @@ pub struct StatusIconExperimental {
 #[serde(deny_unknown_fields)]
 pub struct GroupBarsExperimental {
     pub style: GroupBarStyle,
+    pub mouse: bool,
 }
 
 #[derive(PartialConfig!)]
