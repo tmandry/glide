@@ -151,6 +151,10 @@ pub enum Event {
     // TODO: Consider replacing with WindowsOnScreenUpdated.
     WindowBecameVisible(WindowId),
     WindowDestroyed(WindowId),
+    WindowTitleChanged(
+        WindowId,
+        #[serde(serialize_with = "redact::expose_secret")] Secret<String>,
+    ),
     /// Window was moved or resized.
     ///
     /// We check if the mouse is held down to detect an entered drag. We can't
@@ -347,7 +351,6 @@ pub struct TransactionId(u32);
 
 #[derive(Debug)]
 struct WindowState {
-    #[allow(unused)]
     title: Secret<String>,
     /// The last known frame of the window. Always includes the last write.
     ///
@@ -682,6 +685,13 @@ impl Reactor {
                 {
                     window.moving = false;
                 }
+                return;
+            }
+            Event::WindowTitleChanged(wid, title) => {
+                if let Some(window) = self.windows.get_mut(&wid) {
+                    window.title = title;
+                }
+                // A title doesn't affect the layout.
                 return;
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
