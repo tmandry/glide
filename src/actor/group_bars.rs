@@ -111,9 +111,12 @@ impl GroupBars {
                 self.active_spaces = spaces;
             }
             Event::ConfigChanged(config) => {
-                if config.settings.group_bars != self.config.settings.group_bars {
+                let (new, old) = (&config.settings, &self.config.settings);
+                if new.group_bars != old.group_bars
+                    || new.experimental.group_bars != old.experimental.group_bars
+                {
                     for indicator in self.indicators.values_mut().flat_map(|i| i.values_mut()) {
-                        indicator.view.set_config(&config.settings.group_bars);
+                        indicator.view.set_config(&new.group_bars, &new.experimental.group_bars);
                     }
                 }
                 self.config = config;
@@ -168,8 +171,13 @@ impl GroupBars {
 
         let space_indicators = self.indicators.entry(space_id).or_default();
         let indicator = space_indicators.entry(group.node_id).or_insert_with(|| {
-            let mut view =
-                GroupIndicatorNSView::new(CGRect::ZERO, &self.config.settings.group_bars, self.mtm);
+            let settings = &self.config.settings;
+            let mut view = GroupIndicatorNSView::new(
+                CGRect::ZERO,
+                &settings.group_bars,
+                &settings.experimental.group_bars,
+                self.mtm,
+            );
             view.set_click_callback(Rc::new(move |segment_index| {
                 Self::handle_indicator_clicked(group.node_id, segment_index);
             }));

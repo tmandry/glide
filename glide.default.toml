@@ -228,6 +228,13 @@ status_icon.color = false
 # Ignored; kept for compatibility.
 status_icon.enable = true
 
+# Group bar settings.
+
+# "solid" paints the bar with the group_bars colors. "glass" draws it with the
+# system's Liquid Glass material (a translucent blur on macOS before 26), tinted
+# by the group_bars background colors; colors with some transparency work best.
+group_bars.style = "solid"
+
 # Scroll layout settings.
 
 # Enable the experimental scroll/niri layout and related commands.

@@ -253,6 +253,8 @@ pub struct WindowRuleConditions {
 pub struct Experimental {
     #[derive_args(StatusIconExperimentalPartial)]
     pub status_icon: StatusIconExperimental,
+    #[derive_args(GroupBarsExperimentalPartial)]
+    pub group_bars: GroupBarsExperimental,
     #[derive_args(ScrollConfigPartial)]
     pub scroll: ScrollConfig,
 }
@@ -363,6 +365,14 @@ pub struct StatusIconExperimental {
 }
 
 #[derive(PartialConfig!)]
+#[derive_args(GroupBarsExperimentalPartial)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GroupBarsExperimental {
+    pub style: GroupBarStyle,
+}
+
+#[derive(PartialConfig!)]
 #[derive_args(GroupBarsPartial)]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -407,6 +417,13 @@ impl std::fmt::Display for Color {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "#{}", hex::encode_upper([self.r, self.g, self.b, self.a]))
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBarStyle {
+    Solid,
+    Glass,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
