@@ -126,7 +126,7 @@ pub enum WorkspaceNotification {
     ActiveSpaceChanged,
 }
 
-/// Per-window size constraints applied when the app sets a window's size.
+/// Per-window size constraints and accessibility attributes.
 #[derive(Debug, Clone, Default)]
 pub struct WindowTraits {
     /// Minimum window size enforced by the app.
@@ -134,6 +134,9 @@ pub struct WindowTraits {
     /// Size step enforced by the app (for example, character cell size in a
     /// terminal).
     pub size_increment: Option<CGSize>,
+    /// Accessibility subrole for `kAXSubroleAttribute` (for example,
+    /// `kAXDialogSubrole`). Defaults to `kAXStandardWindowSubrole` when `None`.
+    pub subrole: Option<&'static str>,
 }
 
 impl WindowTraits {
@@ -673,7 +676,9 @@ impl App {
                 let window = self.window_mut(id)?;
                 match &*name {
                     kAXRoleAttribute => Value::String(kAXWindowRole.into()),
-                    kAXSubroleAttribute => Value::String(kAXStandardWindowSubrole.into()),
+                    kAXSubroleAttribute => Value::String(
+                        window.traits.subrole.unwrap_or(kAXStandardWindowSubrole).into(),
+                    ),
                     kAXTitleAttribute => Value::String(window.title.clone()),
                     kAXMinimizedAttribute => Value::Bool(window.minimized),
                     kAXPositionAttribute => Value::Point(window.frame.origin),
