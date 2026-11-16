@@ -438,7 +438,10 @@ impl App {
             id,
             title: title.to_owned(),
             frame,
-            shown: false,
+            // The app puts the window on the desktop it believes is shown.
+            // When the window server handles the `OrderIn`, it tells the app
+            // with `WindowShown` where the window really went.
+            shown: true,
         });
         self.notify(
             ElementId::Application,
