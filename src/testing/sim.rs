@@ -32,9 +32,11 @@ use objc2_core_foundation::CGRect;
 use self::glide::{Actor, Glide};
 pub use self::mac::{Action, WindowTraits};
 use self::mac::{Mac, MissionControl, Notification};
+pub use crate::actor::app::Quiet;
 use crate::actor::layout::LayoutCommand;
 use crate::actor::reactor;
 use crate::sys::app::pid_t;
+use crate::sys::ax::fake;
 use crate::testing::scene::Scene;
 
 /// Something with an inbox and its own event loop.
@@ -66,6 +68,13 @@ impl Schedule {
     /// than 1.
     pub fn each(scenario: impl Fn(Schedule) + Sync) {
         Schedule::sweep(16, scenario);
+    }
+
+    /// Run `scenario` under the fixed schedules and 8 seeded schedules, for
+    /// parameterized tests that also sweep another dimension (such as step
+    /// counts).
+    pub fn sample(scenario: impl Fn(Schedule) + Sync) {
+        Schedule::sweep(8, scenario);
     }
 
     fn sweep(seeds: u64, scenario: impl Fn(Schedule) + Sync) {
@@ -114,6 +123,14 @@ fn env_u64(name: &str) -> Option<u64> {
             .parse()
             .unwrap_or_else(|_| panic!("{name} must be a number, not {value:?}")),
     )
+}
+
+/// A focus event sent by an app actor to the reactor (`ApplicationActivated` or
+/// `ApplicationMainWindowChanged`), paired with its [`Quiet`] classification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FocusReport {
+    App(String, Quiet),
+    Window(String, Quiet),
 }
 
 pub struct Sim {
@@ -225,6 +242,24 @@ impl Sim {
     /// request.
     pub fn set_app_delay(&mut self, pid: pid_t, delay: Duration) {
         self.mac.borrow_mut().set_app_delay(pid, delay);
+    }
+
+    /// Configure whether `Message::MakeKey` requests for `pid` are silently
+    /// dropped by the simulated window server.
+    pub fn set_ignores_make_key(&mut self, pid: pid_t, ignores: bool) {
+        self.mac.borrow_mut().set_ignores_make_key(pid, ignores);
+    }
+
+    /// Advance the simulated clock by `duration` and run until every inbox is
+    /// empty.
+    pub fn wait(&mut self, duration: Duration) {
+        fake::sleep(duration);
+        self.run();
+    }
+
+    /// Return the pid of the simulated app named `name`.
+    pub fn app(&self, name: &str) -> pid_t {
+        self.mac.borrow().app_named(name)
     }
 
     pub fn open_mission_control(&mut self) {
@@ -363,6 +398,12 @@ impl Sim {
         }
         let wid = self.glide.selected_window(space)?;
         Some(mac.title(wid.wsid()?)?.to_owned())
+    }
+
+    /// Return the `ApplicationActivated` and `ApplicationMainWindowChanged`
+    /// events received by the reactor, in arrival order.
+    pub fn focus_reports_from_app_actors(&self) -> &[FocusReport] {
+        self.glide.reported_focus()
     }
 
     /// Each window Glide's selection moved to, in order, on whichever desktop
