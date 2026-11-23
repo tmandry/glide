@@ -111,3 +111,18 @@ fn glide_starts_before_macos_has_caught_up() {
         assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
     });
 }
+
+// TODO: Fails under `Schedule::GlideFirst`. Glide discovers A3 before the
+// desktop switch, and the window server has not yet placed A3 when Glide lists
+// the new desktop's windows, so the space change removes A3 from the layout.
+#[test]
+#[ignore]
+fn window_opened_during_a_desktop_switch_is_tiled() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, a, .. } = TwoDesktops::new(schedule);
+        sim.switch_desktop(2);
+        sim.open_window(a, "A3");
+        sim.run();
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+    });
+}
