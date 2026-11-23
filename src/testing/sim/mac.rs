@@ -21,7 +21,7 @@
 //! An app takes its delay to handle each message. An accessibility request is
 //! a message too, so the app gets to it after everything already in its
 //! inbox, and its caller blocks until the reply comes or the request times
-//! out.
+//! out. An app still handles a request that timed out.
 //!
 //! A [`Notification`] is what an observer outside macOS (such as Glide) sees.
 //! This module has no knowledge of Glide. Choose which process steps next with
@@ -789,6 +789,8 @@ pub struct Mac {
     next_request: u64,
     /// The replies to accessibility requests the apps have handled.
     ax_replies: BTreeMap<AxRequestId, Result<Option<Value>, AXError>>,
+    /// Requests given up on that are still in an app's inbox.
+    cancelled_requests: BTreeSet<AxRequestId>,
 }
 
 impl Mac {
@@ -804,6 +806,7 @@ impl Mac {
             ax_actions: Vec::new(),
             next_request: 0,
             ax_replies: BTreeMap::new(),
+            cancelled_requests: BTreeSet::new(),
         }
     }
 
@@ -1051,7 +1054,9 @@ impl Mac {
                     match message {
                         Message::Ax(id, request) => {
                             let reply = app.ax(request, &mut self.out);
-                            self.ax_replies.insert(id, reply);
+                            if !self.cancelled_requests.remove(&id) {
+                                self.ax_replies.insert(id, reply);
+                            }
                         }
                         message => app.handle(message, &mut self.out),
                     }
@@ -1120,17 +1125,11 @@ impl Mac {
         self.ax_replies.contains_key(&id)
     }
 
-    /// Drop any queued request or pending reply for `id`.
+    /// Discard any pending or future reply for `id`. The app still processes
+    /// the request once it reaches it.
     pub fn cancel_ax_request(&mut self, id: AxRequestId) {
-        self.ax_replies.remove(&id);
-        let processes: Vec<Process> = self.inboxes.keys().copied().collect();
-        for process in processes {
-            let inbox = self.inboxes.get_mut(&process).unwrap();
-            let was_front = matches!(inbox.front(), Some(Message::Ax(i, _)) if *i == id);
-            inbox.retain(|message| !matches!(message, Message::Ax(i, _) if *i == id));
-            if was_front {
-                self.start_front(process);
-            }
+        if self.ax_replies.remove(&id).is_none() {
+            self.cancelled_requests.insert(id);
         }
     }
 
