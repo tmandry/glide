@@ -75,9 +75,8 @@ pub enum Message {
     /// `true`, or only in front of the app's other on-screen windows if
     /// `false`.
     OrderFront(WindowServerId, bool),
-    /// From an app: the window was minimized to the Dock, or restored from it.
-    /// A restored window comes to the front, its app is activated, and its
-    /// desktop is shown.
+    /// From the Dock: minimize the window, or restore it. A restored window
+    /// comes to the front, its app is activated, and its desktop is shown.
     SetMinimized(WindowServerId, bool),
     /// Give the window the keyboard focus, activating its app.
     MakeKey(WindowServerId),
@@ -103,6 +102,8 @@ pub enum Message {
     /// One of the app's windows is now on the desktop being shown, or no
     /// longer is.
     WindowShown(WindowServerId, bool),
+    /// One of the app's windows was minimized to the Dock, or restored from it.
+    Minimized(WindowServerId, bool),
 }
 
 /// Names an accessibility request sent with [`Mac::ax_request`].
@@ -343,8 +344,12 @@ impl WindowServer {
                 let Some(window) = self.windows.get_mut(&wsid) else {
                     return;
                 };
+                if window.minimized == minimized {
+                    return;
+                }
                 window.minimized = minimized;
                 let (pid, desktop) = (window.pid, window.desktop);
+                out.send(Process::App(pid), Message::Minimized(wsid, minimized));
                 if !minimized {
                     if let Some(at) = self.order.iter().position(|&w| w == wsid) {
                         self.order.remove(at);
@@ -407,7 +412,8 @@ impl WindowServer {
             | Message::Activate
             | Message::Deactivate
             | Message::BecomeMain(_)
-            | Message::WindowShown(..) => {
+            | Message::WindowShown(..)
+            | Message::Minimized(..) => {
                 unreachable!("{message:?} is for an app")
             }
         }
@@ -600,9 +606,10 @@ impl App {
         }
     }
 
-    /// Minimize a window to the Dock, or restore it. Minimizing the main
-    /// window makes the most recent window that isn't minimized the main
-    /// window, and a restored window becomes the main window.
+    /// Record that a window was minimized to the Dock, or restored from it.
+    /// Minimizing the main window makes the most recent window that isn't
+    /// minimized the main window, and a restored window becomes the main
+    /// window.
     fn set_minimized(&mut self, wsid: WindowServerId, minimized: bool, out: &mut Outbox) {
         let Some(window) = self.windows.iter_mut().find(|w| w.id == wsid) else {
             return;
@@ -617,7 +624,6 @@ impl App {
             kAXWindowDeminiaturizedNotification
         };
         self.notify(element(wsid), name, element(wsid), out);
-        out.send(Process::WindowServer, Message::SetMinimized(wsid, minimized));
         if !minimized {
             self.set_main_window(Some(wsid), out);
         } else if self.main_window == Some(wsid) {
@@ -665,6 +671,7 @@ impl App {
                     window.shown = shown;
                 }
             }
+            Message::Minimized(wsid, minimized) => self.set_minimized(wsid, minimized, out),
             _ => unreachable!("{message:?} is for the window server"),
         }
     }
@@ -880,22 +887,14 @@ impl Mac {
 
     /// Minimize a window to the Dock.
     pub fn minimize_window(&mut self, wsid: WindowServerId) {
-        let app = Self::app_of(&mut self.apps, wsid);
-        app.set_minimized(wsid, true, &mut self.out);
+        self.out.send(Process::WindowServer, Message::SetMinimized(wsid, true));
         self.route();
     }
 
     /// Restore a minimized window from the Dock.
     pub fn restore_window(&mut self, wsid: WindowServerId) {
-        let app = Self::app_of(&mut self.apps, wsid);
-        app.set_minimized(wsid, false, &mut self.out);
+        self.out.send(Process::WindowServer, Message::SetMinimized(wsid, false));
         self.route();
-    }
-
-    fn app_of(apps: &mut BTreeMap<pid_t, App>, wsid: WindowServerId) -> &mut App {
-        apps.values_mut()
-            .find(|app| app.windows.iter().any(|w| w.id == wsid))
-            .expect("window does not exist")
     }
 
     /// Click a window on screen.
