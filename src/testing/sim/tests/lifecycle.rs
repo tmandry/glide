@@ -110,3 +110,21 @@ fn glide_starts_before_macos_has_caught_up() {
         assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
     });
 }
+
+// TODO: Fails under GlideFirst. Glide hears about A3 before the desktop
+// switch, and the window server hasn't placed A3 when Glide lists the windows
+// on the new desktop, so the switch takes A3 out of the layout. Nothing tells
+// Glide once the window server places it. Fix by looking up the windows Glide
+// knows but the window server hasn't placed when it lists a desktop's
+// windows.
+#[test]
+#[ignore]
+fn window_opened_during_a_desktop_switch_is_tiled() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, a, .. } = TwoDesktops::new(schedule);
+        sim.switch_desktop(2);
+        sim.open_window(a, "A3");
+        sim.run();
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+    });
+}
