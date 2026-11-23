@@ -302,11 +302,11 @@ fn the_user_activating_an_app_after_a_failed_activation_moves_the_selection() {
         sim.set_ignores_make_key(a, true);
         sim.command(LayoutCommand::ToggleFocusFloating);
         // Call `sim.sim.run()` directly to skip `Harness::check_invariants`:
-        // Glide's selection and the key window disagree until the user acts.
+        // the raise times out, and Glide's selection and the key window
+        // disagree until the user acts.
         sim.sim.run();
         sim.set_ignores_make_key(a, false);
-        // Advance past the raise timeout, still skipping invariants until the
-        // user clicks.
+        // Wait past the raise's activation window before the user clicks.
         sim.sim.wait(Duration::from_secs(2));
 
         sim.click_window("A1");
