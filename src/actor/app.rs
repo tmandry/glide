@@ -369,11 +369,20 @@ impl State {
             {
                 Ok(()) => {}
                 Err(RaiseError::RaiseCancelled) => {
-                    // Only the raise manager cancels, and it drops the pending
-                    // raises when it does. Reporting the failure would tell the
-                    // reactor the focus is where it was before the raise, which
-                    // is wrong if the activation we already asked for lands.
-                    debug!("Raise request cancelled");
+                    // Activation was never requested, so report failure via
+                    // `RaiseRequestFailed`.
+                    debug!("Raise request cancelled before activating");
+                    this.borrow().send_event(Event::RaiseRequestFailed {
+                        windows: wids,
+                        sequence_id,
+                        quiet,
+                    });
+                }
+                Err(RaiseError::RaiseCancelledAfterActivating) => {
+                    // Activation was already requested and may still arrive, so
+                    // shorten its attribution window instead of sending
+                    // `RaiseRequestFailed`.
+                    debug!("Raise request cancelled after activating");
                     this.borrow_mut().expire_pending_activation();
                 }
                 Err(e) => {
@@ -787,6 +796,8 @@ impl State {
 enum RaiseError {
     #[error("raise request cancelled")]
     RaiseCancelled,
+    #[error("raise request cancelled after asking for the activation")]
+    RaiseCancelledAfterActivating,
     #[error("accessibility error: {0}")]
     AXError(#[from] accessibility::Error),
 }
@@ -858,6 +869,9 @@ impl State {
         // notification soon and we'll match out against it, incorrectly marking
         // it as quiet. Otherwise nothing bad happens.
         let is_frontmost: bool = trace("is_frontmost", &this.app, || this.app.frontmost())?.value();
+        // Check for cancellation before activating so a cancelled raise
+        // releases `raise_lock` sooner.
+        check_cancel()?;
 
         // Make this the key window. This ensures that the window has focus and
         // can receive keyboard events, and activates the app if it isn't
@@ -869,8 +883,10 @@ impl State {
         // make_key_window, but try to avoid that because we would not have the
         // same guarantees with NSRunningApplication, which dispatches a request
         // to the application and does not wait for it to complete.
-        let make_key_result =
-            ax::make_key_window(this.pid, WindowServerId::try_from(&*this.window(first)?.elem)?);
+        let wsid = WindowServerId::try_from(&*this.window(first)?.elem)?;
+        // Check for cancellation again before calling `make_key_window`.
+        check_cancel()?;
+        let make_key_result = ax::make_key_window(this.pid, wsid);
         if make_key_result.is_err() {
             warn!(?this.pid, "Failed to activate app");
         }
@@ -1107,7 +1123,7 @@ impl State {
             _ = rx => {}
             _ = token.cancelled() => {
                 debug!("Raise cancelled while awaiting activation event");
-                return Err(RaiseError::RaiseCancelled);
+                return Err(RaiseError::RaiseCancelledAfterActivating);
             }
         }
         trace!("Activation complete");
