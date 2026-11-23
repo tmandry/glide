@@ -36,11 +36,7 @@ fn focus_a1(sim: &Harness) -> LayoutCommand {
     })
 }
 
-// TODO: Glide's selection stays on A1 because the raise manager cancels the
-// raise before A's actor requests activation, and a cancelled raise does not
-// report failure.
 #[test]
-#[ignore]
 fn the_selection_returns_when_an_app_is_too_slow_to_raise() {
     Schedule::each(|schedule| {
         let (mut sim, a, _) = two_apps(schedule);
