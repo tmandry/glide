@@ -1192,9 +1192,28 @@ impl Reactor {
         // undiscovered windows.
         self.window_ids
             .extend(new.iter().flat_map(|(wid, info)| info.sys_id.map(|wsid| (wsid, *wid))));
+        let unplaced: Vec<WindowId> = new
+            .iter()
+            .filter(|(_, info)| {
+                info.sys_id
+                    .filter(|wsid| !self.visible_windows.contains(wsid))
+                    .and_then(|wsid| self.window_server_info.get(&wsid))
+                    .is_some_and(|info| info.spaces.is_empty())
+            })
+            .map(|&(wid, _)| wid)
+            .collect();
         self.windows.extend(new.into_iter().map(|(wid, info)| (wid, info.into())));
         let spaces: Vec<_> = self.screens.iter().flat_map(|screen| screen.space).collect();
         self.update_app_windows_on_screen(pid, &spaces);
+        // A window the window server hasn't placed yet goes on the active
+        // space, as when it is created.
+        for wid in unplaced {
+            if let Some(space) = self.layout_space_for_window(wid)
+                && let Some(info) = self.layout_window_info(wid)
+            {
+                self.send_layout_event(LayoutEvent::WindowAdded(space, wid, info));
+            }
+        }
         // If it's possible we just added the main window to the layout, make
         // sure the layout knows it's focused.
         if let Some(main_window) = self.main_window() {
