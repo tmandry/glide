@@ -622,6 +622,13 @@ impl LayoutManager {
                 }
             }
             LayoutEvent::WindowSpaceChanged { wid, added, removed, info } => {
+                if added.is_some() {
+                    self.floating_restore_frames
+                        .entry(wid)
+                        .or_insert(FloatingRestoreFrame { frame: info.frame });
+                } else if removed.is_some() {
+                    self.last_floating_focus.take_if(|f| *f == wid);
+                }
                 if self.floating_windows.contains(&wid) {
                     // Floating windows live outside the tree, tracked per space
                     // in active_floating_windows.
@@ -648,7 +655,9 @@ impl LayoutManager {
                             }
                             WindowClass::Regular => {
                                 let layout = self.layout(added);
-                                if self.tree.is_scroll_layout(layout) {
+                                if self.tree.window_node(layout, wid).is_some() {
+                                    // Already laid out in this space.
+                                } else if self.tree.is_scroll_layout(layout) {
                                     self.add_scroll_window(layout, wid);
                                 } else {
                                     self.tree.add_window_after(
