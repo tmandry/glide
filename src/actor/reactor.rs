@@ -286,6 +286,10 @@ pub struct Reactor {
     /// Last focused window per space, paired with the raise sequence id when a
     /// layout focus request caused it.
     last_focused_per_space: HashMap<SpaceId, (WindowId, Option<u64>)>,
+    /// Target window and sequence id of the latest focus raise sent to the
+    /// raise manager. Earlier raises are ignored until it fails or its window
+    /// or app disappears.
+    latest_focus_raise: Option<(WindowId, u64)>,
     next_raise_sequence: u64,
     in_drag: bool,
     expose_active: bool,
@@ -483,6 +487,7 @@ impl Reactor {
             active_screen_idx: None,
             main_window_tracker: MainWindowTracker::default(),
             last_focused_per_space: HashMap::default(),
+            latest_focus_raise: None,
             next_raise_sequence: 1,
             in_drag: false,
             expose_active: false,
@@ -637,6 +642,9 @@ impl Reactor {
                 }
             }
             Event::ApplicationThreadTerminated(pid) => {
+                if self.latest_focus_raise.is_some_and(|(focused, _)| focused.pid == pid) {
+                    self.latest_focus_raise = None;
+                }
                 self.apps.remove(&pid);
                 for (_, window) in self.windows.iter_mut().filter(|(wid, _)| wid.pid == pid) {
                     window.moving = false;
@@ -685,6 +693,9 @@ impl Reactor {
             Event::WindowDestroyed(wid) => {
                 if self.resizing_window == Some(wid) {
                     self.resizing_window = None;
+                }
+                if self.latest_focus_raise.is_some_and(|(focused, _)| focused == wid) {
+                    self.latest_focus_raise = None;
                 }
                 if self.windows.remove(&wid).is_none() {
                     warn!("Got destroyed event for unknown window {wid:?}");
@@ -1030,6 +1041,11 @@ impl Reactor {
                     sequence_id,
                 };
                 _ = self.raise_manager_tx.send((Span::current(), msg));
+                if quiet == Quiet::No
+                    && self.latest_focus_raise.is_some_and(|(_, latest)| latest == sequence_id)
+                {
+                    self.latest_focus_raise = None;
+                }
                 let spaces: Vec<_> = self.screens.iter().flat_map(|screen| screen.space).collect();
                 // Ignore stale failures after another focus change on the space.
                 let still_focused = windows.last().copied().is_some_and(|wid| {
@@ -1107,7 +1123,12 @@ impl Reactor {
                 self.config = config;
             }
         }
-        if let Some((raised_window, _)) = raised_window {
+        // Ignore focus reports from raises superseded by a newer focus raise.
+        let superseded = |cause| match (cause, self.latest_focus_raise) {
+            (Cause::Raise(sequence_id), Some((_, latest))) => sequence_id < latest,
+            _ => false,
+        };
+        if let Some((raised_window, _)) = raised_window.filter(|&(_, cause)| !superseded(cause)) {
             if !self.expose_active {
                 self.add_window_if_untracked(raised_window, &mut animation_focus_wids);
             }
@@ -1453,6 +1474,9 @@ impl Reactor {
         }
         let sequence_id = self.next_raise_sequence;
         self.next_raise_sequence += 1;
+        if let Some(wid) = focus_window {
+            self.latest_focus_raise = Some((wid, sequence_id));
+        }
         if let Some(wid) = focus_window
             && let Some(space) = self.layout_space_for_window(wid)
         {
