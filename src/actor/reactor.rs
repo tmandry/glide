@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 use tracing::{Span, debug, error, info, instrument, trace, warn};
 
 use super::mouse;
-use crate::actor::app::{AppInfo, AppThreadHandle, Quiet, Request, WindowInfo};
+use crate::actor::app::{AppInfo, AppThreadHandle, Cause, Quiet, Request, WindowInfo};
 use crate::actor::layout::{self, LayoutCommand, LayoutEvent, LayoutManager, LayoutWindowInfo};
 use crate::actor::raise::{self, RaiseManager, RaiseRequest};
 use crate::actor::space_manager::{SpaceManager, SpaceState};
@@ -119,11 +119,11 @@ pub enum Event {
     },
     ApplicationTerminated(pid_t),
     ApplicationThreadTerminated(pid_t),
-    ApplicationActivated(pid_t, Quiet),
+    ApplicationActivated(pid_t, Quiet, #[serde(default)] Cause),
     ApplicationDeactivated(pid_t),
     ApplicationGloballyActivated(pid_t),
     ApplicationGloballyDeactivated(pid_t),
-    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet),
+    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet, #[serde(default)] Cause),
 
     WindowsDiscovered {
         pid: pid_t,
@@ -1006,7 +1006,7 @@ impl Reactor {
                 self.config = config;
             }
         }
-        if let Some(raised_window) = raised_window {
+        if let Some((raised_window, _)) = raised_window {
             // The selection follows the focus now, so a failure reported for
             // an earlier raise has nothing to move it back from.
             self.last_focus_request = None;
@@ -3001,8 +3001,14 @@ pub mod tests {
         let start = Instant::now();
         // Each saver is replaced after it is finished, so anything it is asked
         // to save is written.
-        let focus =
-            |idx| Event::ApplicationMainWindowChanged(1, Some(WindowId::new(1, idx)), Quiet::No);
+        let focus = |idx| {
+            Event::ApplicationMainWindowChanged(
+                1,
+                Some(WindowId::new(1, idx)),
+                Quiet::No,
+                Cause::Other,
+            )
+        };
 
         reactor.saver = Some(Saver::spawn(path.clone(), session.clone()));
         reactor.handle_event_at(focus(1), start);

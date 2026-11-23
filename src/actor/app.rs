@@ -153,6 +153,15 @@ pub enum Quiet {
     No,
 }
 
+/// Whether the app actor attributes a change of the frontmost app or of an
+/// app's main window to one of Glide's raises, and to which raise sequence.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum Cause {
+    Raise(u64),
+    #[default]
+    Other,
+}
+
 pub fn spawn_app_thread(
     pid: pid_t,
     info: AppInfo,
@@ -180,8 +189,9 @@ struct State {
     last_window_idx: u32,
     main_window: Option<WindowId>,
     /// An activation we asked for, until the deadline by which we stop
-    /// attributing activation and main window events to it.
-    last_activated: Option<(Instant, Quiet, Option<WindowId>, oneshot::Sender<()>)>,
+    /// attributing activation and main window events to it, with the raise's
+    /// sequence id and the window it expects to become the main window.
+    last_activated: Option<(Instant, Quiet, u64, Option<WindowId>, oneshot::Sender<()>)>,
     is_frontmost: bool,
     raises_tx: Sender<(Span, RaiseRequest)>,
     raise_lock: RaiseLock,
@@ -713,8 +723,8 @@ impl State {
                 // A raise we started may be waiting on the activation event
                 // that goes with this change. The app can report the new main
                 // window first, so use the marker the raise left behind.
-                let quiet_if = self.take_pending_quiet_window_change();
-                self.on_main_window_changed(quiet_if);
+                let raised = self.take_pending_window_change();
+                self.on_main_window_changed(raised);
             }
             kAXWindowCreatedNotification => {
                 if self.id(&elem).is_ok() {
@@ -885,14 +895,10 @@ impl State {
         // Workaround: Don't expect activation events for non-standard windows
         // or we may time out waiting for them.
         if !is_frontmost && make_key_result.is_ok() && is_standard {
-            if wids.len() == 1 {
-                // `quiet` only applies if the first window is also the last.
-                let quiet_window_change = (quiet == Quiet::Yes).then_some(first);
-                Self::wait_for_activation(this, quiet, quiet_window_change, &token).await?;
-            } else {
-                // Windows before the last are always quiet.
-                Self::wait_for_activation(this, Quiet::Yes, Some(first), &token).await?;
-            }
+            // `quiet` only applies if the first window is also the last.
+            // Windows before the last are always quiet.
+            let quiet_first = if wids.len() == 1 { quiet } else { Quiet::Yes };
+            Self::wait_for_activation(this, quiet_first, sequence_id, first, &token).await?;
             this = this_ref.borrow_mut();
         } else {
             // Don't expect an activation event; send the raise completion right
@@ -917,21 +923,21 @@ impl State {
             this.send_event(Event::RaiseCompleted { window_id: wid, sequence_id });
 
             let is_last = i + 1 == wids.len();
-            let quiet_if = if is_last {
+            let quiet_window = if is_last {
                 // At this point we should be able to unlock the mutex and let
                 // another app go. Other apps won't interfere with reading our
                 // main window below, and if another raise request is queued for
                 // this app, it won't be processed until we return.
                 mutex_guard.take();
-                (quiet == Quiet::Yes).then_some(wid)
+                quiet
             } else {
                 // `quiet` only applies to the last window. The ones below it
                 // should always be quiet.
-                Some(wid)
+                Quiet::Yes
             };
 
             // Observe the main window change and send the event if applicable.
-            let main_window = this.on_main_window_changed(quiet_if);
+            let main_window = this.on_main_window_changed(Some((wid, quiet_window, sequence_id)));
             if main_window != Some(wid) {
                 let desired = this.window(wid).map(|w| &w.elem).ok();
                 if let Some(id) = main_window
@@ -955,17 +961,18 @@ impl State {
         Ok(())
     }
 
-    /// Takes the window an in-flight raise expects to become the main window.
+    /// Takes the window an in-flight raise expects to become the main window,
+    /// with the raise's `Quiet` and sequence id.
     ///
     /// Only applies to one main window change. A cancelled raise can leave this
     /// set with no activation event coming to consume it, and the user may
     /// focus the same window before it ages out.
-    fn take_pending_quiet_window_change(&mut self) -> Option<WindowId> {
-        let (deadline, _, quiet_window_change, _) = self.last_activated.as_mut()?;
+    fn take_pending_window_change(&mut self) -> Option<(WindowId, Quiet, u64)> {
+        let (deadline, quiet, sequence_id, window, _) = self.last_activated.as_mut()?;
         if ax::now() >= *deadline {
             return None;
         }
-        quiet_window_change.take()
+        Some((window.take()?, *quiet, *sequence_id))
     }
 
     /// Shortens the window in which an activation is attributed to a raise that
@@ -981,7 +988,12 @@ impl State {
         *deadline = (*deadline).min(ax::now() + CANCELLED_ACTIVATION_GRACE);
     }
 
-    fn on_main_window_changed(&mut self, quiet_if: Option<WindowId>) -> Option<WindowId> {
+    /// Read the main window and report it if it changed. A change to the
+    /// window in `raised` is attributed to the raise, with its `Quiet`.
+    fn on_main_window_changed(
+        &mut self,
+        raised: Option<(WindowId, Quiet, u64)>,
+    ) -> Option<WindowId> {
         // Always read back the main window instead of getting it from an event,
         // in case the event is stale. This is necessary because we sometimes
         // manufacture events and don't want them to be incorrectly interleaved.
@@ -1017,14 +1029,15 @@ impl State {
             return Some(wid);
         }
         self.main_window = Some(wid);
-        let quiet = match quiet_if {
-            Some(id) if id == wid => Quiet::Yes,
-            _ => Quiet::No,
+        let (quiet, cause) = match raised {
+            Some((id, quiet, sequence_id)) if id == wid => (quiet, Cause::Raise(sequence_id)),
+            _ => (Quiet::No, Cause::Other),
         };
         self.send_ws_request(window_server::Event::ApplicationMainWindowChanged(
             self.pid,
             Some(wid),
             quiet,
+            cause,
         ));
         Some(wid)
     }
@@ -1052,7 +1065,7 @@ impl State {
             // "collapsed" anyway. If the raise action sets self.last_activated
             // it's because it observed the app not being frontmost, and even if
             // we haven't, we need to tell it that the app is activated again.
-            let (quiet_activation, quiet_window_change) = match self.last_activated.take() {
+            let (quiet_activation, raised, cause) = match self.last_activated.take() {
                 // Since it is possible for an activation to not happen for some
                 // reason, we are stuck with using a timeout so we don't
                 // suppress real events in the future.
@@ -1061,27 +1074,28 @@ impl State {
                 // last_activated was set, it's because we initiated an
                 // activation event, so we still want to mark it as quiet if
                 // applicable.
-                Some((deadline, quiet_activation, quiet_window_change, tx))
+                Some((deadline, quiet_activation, sequence_id, window, tx))
                     if ax::now() < deadline =>
                 {
                     // Initiated by us.
                     trace!("by us");
                     _ = tx.send(());
-                    (quiet_activation, quiet_window_change)
+                    let raised = window.map(|wid| (wid, quiet_activation, sequence_id));
+                    (quiet_activation, raised, Cause::Raise(sequence_id))
                 }
                 _ => {
                     // Initiated by the user or system.
                     trace!("by user");
-                    (Quiet::No, None)
+                    (Quiet::No, None, Cause::Other)
                 }
             };
 
             // We often get this notification before getting the main window
             // changed notification. First read the main window and send a
             // notification if it changed.
-            self.on_main_window_changed(quiet_window_change);
+            self.on_main_window_changed(raised);
 
-            Event::ApplicationActivated(self.pid, quiet_activation)
+            Event::ApplicationActivated(self.pid, quiet_activation, cause)
         };
 
         if old_frontmost != is_frontmost {
@@ -1093,16 +1107,13 @@ impl State {
     async fn wait_for_activation(
         mut this: RefMut<'_, Self>,
         quiet_activation: Quiet,
-        quiet_window_change: Option<WindowId>,
+        sequence_id: u64,
+        window: WindowId,
         token: &CancellationToken,
     ) -> Result<(), RaiseError> {
         let (tx, rx) = oneshot::channel();
-        this.last_activated = Some((
-            ax::now() + ACTIVATION_TIMEOUT,
-            quiet_activation,
-            quiet_window_change,
-            tx,
-        ));
+        let deadline = ax::now() + ACTIVATION_TIMEOUT;
+        this.last_activated = Some((deadline, quiet_activation, sequence_id, Some(window), tx));
         drop(this); // Don't use RefCell across await.
         trace!("Awaiting activation");
         select! {
