@@ -80,3 +80,29 @@ fn layout_recovers_after_an_app_stops_hanging() {
         sim.scene().assert("A1").same_size_as("B1").same_size_as("B2");
     });
 }
+
+// TODO: Fails under most schedules. Glide sets a window's size before its
+// position, and gives up on the position once the size times out. A handles
+// the size after it stops hanging, but A1 already has that size, so nothing
+// changes and Glide never sends the position again.
+#[test]
+#[ignore]
+fn a_window_moved_while_its_app_hangs_moves_once_the_app_responds() {
+    Schedule::each(|schedule| {
+        let (mut sim, a, _) = two_apps(schedule);
+        let a1_was_left = sim.scene().frame("A1").origin.x < sim.scene().frame("B1").origin.x;
+        sim.set_app_hung(a, true);
+        // Swap B1, which is selected, with A1. Neither changes size.
+        sim.command(LayoutCommand::MoveNode(if a1_was_left {
+            Direction::Left
+        } else {
+            Direction::Right
+        }));
+        sim.run();
+        sim.set_app_hung(a, false);
+        sim.run();
+        let scene = sim.scene();
+        let a1_is_left = scene.frame("A1").origin.x < scene.frame("B1").origin.x;
+        assert_eq!(a1_is_left, !a1_was_left, "{schedule:?}: {}", scene.draw());
+    });
+}
