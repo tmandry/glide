@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::Event;
-use crate::actor::app::Quiet;
+use crate::actor::app::{Cause, Quiet};
 use crate::collections::HashMap;
 use crate::sys::app::pid_t;
 use crate::sys::window_server::WindowId;
@@ -17,13 +17,15 @@ pub(crate) struct MainWindowTracker {
 struct AppState {
     is_frontmost: bool,
     frontmost_is_quiet: Quiet,
+    frontmost_cause: Cause,
     main_window: Option<WindowId>,
 }
 
 impl MainWindowTracker {
-    /// Returns Some(wid) if a WindowFocused layout event should be produced.
+    /// Returns the window and the cause of the change if a WindowFocused
+    /// layout event should be produced.
     #[must_use]
-    pub fn handle_event(&mut self, event: &Event) -> Option<WindowId> {
+    pub fn handle_event(&mut self, event: &Event) -> Option<(WindowId, Cause)> {
         // There are two kinds of edges that can transition from one main window
         // state to another. One is an app main window change and the other
         // is a frontmost app change. Either can be labelled with quiet;
@@ -31,7 +33,7 @@ impl MainWindowTracker {
         // recent frontmost update of that app applies (even if the actual
         // event was a global frontmost change). If the main window changes on
         // a non-quiet edge we will produce a layout event.
-        let (event_pid, quiet_edge) = match event {
+        let (event_pid, quiet_edge, cause) = match event {
             &Event::ApplicationLaunched {
                 pid, is_frontmost, main_window, ..
             } => {
@@ -40,20 +42,22 @@ impl MainWindowTracker {
                     AppState {
                         is_frontmost,
                         frontmost_is_quiet: Quiet::No,
+                        frontmost_cause: Cause::Other,
                         main_window,
                     },
                 );
-                (pid, Quiet::No)
+                (pid, Quiet::No, Cause::Other)
             }
             &Event::ApplicationThreadTerminated(pid) => {
                 self.apps.remove(&pid);
                 return None;
             }
-            &Event::ApplicationActivated(pid, quiet) => {
+            &Event::ApplicationActivated(pid, quiet, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.is_frontmost = true;
                 app.frontmost_is_quiet = quiet;
-                (pid, quiet)
+                app.frontmost_cause = cause;
+                (pid, quiet, cause)
             }
             &Event::ApplicationDeactivated(pid) => {
                 let app = self.apps.get_mut(&pid)?;
@@ -65,18 +69,35 @@ impl MainWindowTracker {
                 // this and the ApplicationActivated event.
                 self.global_frontmost = Some(pid);
                 let Some(app) = self.apps.get(&pid) else { return None };
-                (pid, app.frontmost_is_quiet)
+                (pid, app.frontmost_is_quiet, app.frontmost_cause)
             }
             &Event::ApplicationGloballyDeactivated(pid) => {
                 if self.global_frontmost == Some(pid) {
                     self.global_frontmost = None;
                 }
+                // The app can be activated again without its app actor seeing
+                // it deactivated, so the raise that activated it before
+                // explains nothing after this.
+                if let Some(app) = self.apps.get_mut(&pid) {
+                    app.frontmost_cause = Cause::Other;
+                }
                 return None;
             }
-            &Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
+            &Event::ApplicationMainWindowChanged(pid, wid, quiet, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.main_window = wid;
-                (pid, quiet)
+                // A later raise or the user can change the main window before
+                // the global activation the app's raise caused arrives. That
+                // activation is then for this window.
+                let later = match (app.frontmost_cause, cause) {
+                    (Cause::Raise(_), Cause::Other) => true,
+                    (Cause::Raise(earlier), Cause::Raise(now)) => now > earlier,
+                    _ => false,
+                };
+                if app.is_frontmost && quiet == Quiet::No && later {
+                    app.frontmost_cause = cause;
+                }
+                (pid, quiet, cause)
             }
             Event::ApplicationTerminated(..)
             | Event::StartupComplete
@@ -104,7 +125,7 @@ impl MainWindowTracker {
         };
         if Some(event_pid) == self.global_frontmost && quiet_edge == Quiet::No {
             if let Some(wid) = self.main_window() {
-                return Some(wid);
+                return Some((wid, cause));
             }
         }
         None
@@ -146,9 +167,41 @@ mod tests {
     use test_log::test;
 
     use super::super::testing::{Apps, make_windows};
-    use super::super::{Event, ExposeActive, LayoutManager, Quiet, Reactor, SpaceId, WindowId};
+    use super::super::{
+        Cause, Event, ExposeActive, LayoutManager, Quiet, Reactor, SpaceId, WindowId,
+    };
     use crate::sys::screen::CoordinateConverter;
     use crate::sys::window_server::{WindowServerInfo, WindowsOnScreen};
+
+    #[test]
+    fn a_global_activation_takes_the_cause_of_the_main_window_change_before_it() {
+        use Event::*;
+        let mut tracker = super::MainWindowTracker::default();
+        let a1 = WindowId::new(1, 1);
+        let a2 = WindowId::new(1, 2);
+        let launched = |pid, main_window| ApplicationLaunched {
+            pid,
+            info: Default::default(),
+            handle: crate::actor::app::AppThreadHandle::new_for_test(
+                tokio::sync::mpsc::unbounded_channel().0,
+            ),
+            is_frontmost: false,
+            main_window,
+            visible_windows: vec![],
+        };
+        let _ = tracker.handle_event(&launched(1, Some(a1)));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Quiet::No, Cause::Raise(1)));
+        let _ = tracker.handle_event(&ApplicationMainWindowChanged(
+            1,
+            Some(a2),
+            Quiet::No,
+            Cause::Raise(2),
+        ));
+        assert_eq!(
+            tracker.handle_event(&ApplicationGloballyActivated(1)),
+            Some((a2, Cause::Raise(2)))
+        );
+    }
 
     #[test]
     fn it_tracks_frontmost_app_and_main_window_correctly() {
@@ -179,13 +232,14 @@ mod tests {
 
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
-        reactor.handle_event(ApplicationActivated(2, Quiet::No));
+        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(2));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
             Quiet::No,
+            Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
@@ -193,6 +247,7 @@ mod tests {
             1,
             Some(WindowId::new(1, 2)),
             Quiet::No,
+            Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
         reactor.handle_event(ApplicationDeactivated(1));
@@ -242,28 +297,30 @@ mod tests {
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationGloballyActivated(2));
-        reactor.handle_event(ApplicationActivated(2, Quiet::Yes));
+        reactor.handle_event(ApplicationActivated(2, Quiet::Yes, Cause::Raise(1)));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
             Quiet::Yes,
+            Cause::Raise(1),
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
 
-        reactor.handle_event(ApplicationActivated(2, Quiet::No));
+        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 1)),
             Quiet::Yes,
+            Cause::Raise(1),
         ));
         assert_eq!(Some(WindowId::new(2, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
-        reactor.handle_event(ApplicationActivated(1, Quiet::Yes));
+        reactor.handle_event(ApplicationActivated(1, Quiet::Yes, Cause::Raise(1)));
         reactor.handle_event(ApplicationGloballyActivated(1));
         assert_eq!(Some(WindowId::new(1, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
@@ -272,6 +329,7 @@ mod tests {
             1,
             Some(WindowId::new(1, 2)),
             Quiet::No,
+            Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(1, 2)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
@@ -382,7 +440,7 @@ mod tests {
             WindowsOnScreen::new(vec![]),
             ExposeActive(false),
         ));
-        reactor.handle_event(ApplicationActivated(3, Quiet::No));
+        reactor.handle_event(ApplicationActivated(3, Quiet::No, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(3));
         reactor.handle_event(WindowsDiscovered {
             pid,
