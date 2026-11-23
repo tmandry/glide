@@ -36,13 +36,7 @@ fn window_opens_and_closes_before_the_first_read() {
     });
 }
 
-// TODO: Fails under `Schedule::GlideFirst`. Glide reads B's
-// `kAXWindowsAttribute` before the window server processes `OrderIn` and
-// assigns B1 to a desktop, so B1 is never laid out. Check whether a real app
-// can list a window before the window server places it (outside Mission
-// Control) before treating this as a Glide bug.
 #[test]
-#[ignore]
 fn app_launches_during_startup() {
     Schedule::each(|schedule| {
         let mut sim = Harness::new(schedule, screen(), 1);
@@ -106,11 +100,7 @@ fn desktop_round_trip_keeps_windows() {
     });
 }
 
-// TODO: Fails under `Schedule::GlideFirst` for the same reason as
-// `app_launches_during_startup`: Glide reads A's `kAXWindowsAttribute` before
-// the window server processes `OrderIn` and assigns A1 to a desktop.
 #[test]
-#[ignore]
 fn glide_starts_before_macos_has_caught_up() {
     Schedule::each(|schedule| {
         let mut sim = Harness::new(schedule, screen(), 1);
