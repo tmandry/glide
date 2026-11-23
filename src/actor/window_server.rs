@@ -175,7 +175,17 @@ impl WindowServer {
                 visible_windows,
             } => {
                 let spaces = self.screen_spaces();
-                let on_screen = self.get_windows_for_spaces(&spaces);
+                let mut on_screen = self.get_windows_for_spaces(&spaces);
+                // Query window server info for any accessibility-visible window
+                // not yet on screen.
+                let not_on_screen: Vec<_> = visible_windows
+                    .iter()
+                    .flat_map(|(_, info)| info.sys_id)
+                    .filter(|wsid| !on_screen.visible.contains(wsid))
+                    .collect();
+                on_screen
+                    .info
+                    .extend(not_on_screen.into_iter().flat_map(|wsid| self.get_window(wsid)));
                 self.send_reactor_event(reactor::Event::WindowsOnScreenUpdated {
                     pid: Some(pid),
                     on_screen,
