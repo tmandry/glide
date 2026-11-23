@@ -36,12 +36,7 @@ fn window_opens_and_closes_before_the_first_read() {
     });
 }
 
-// TODO: Fails under GlideFirst. Glide reads B's window list before the window
-// server has put B1 on a desktop, and never lays B1 out. Check whether a real
-// app can list a window the window server hasn't placed, outside Mission
-// Control, before treating this as a bug.
 #[test]
-#[ignore]
 fn app_launches_during_startup() {
     Schedule::each(|schedule| {
         let mut sim = Harness::new(schedule, screen(), 1);
@@ -104,11 +99,7 @@ fn desktop_round_trip_keeps_windows() {
     });
 }
 
-// TODO: Fails under GlideFirst, for the same reason as
-// `app_launches_during_startup`: Glide reads A's window list before the window
-// server has put A1 on a desktop.
 #[test]
-#[ignore]
 fn glide_starts_before_macos_has_caught_up() {
     Schedule::each(|schedule| {
         let mut sim = Harness::new(schedule, screen(), 1);
