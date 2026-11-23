@@ -68,12 +68,7 @@ fn a_hung_app_does_not_hold_up_other_apps() {
     });
 }
 
-// TODO: Glide doesn't write A1's frame again after the write to the hung app
-// timed out, so A1 keeps its old frame under every schedule. The simulated
-// app drops a request that timed out. Check whether a real app still applies
-// it once it responds again before treating this as a bug.
 #[test]
-#[ignore]
 fn layout_recovers_after_an_app_stops_hanging() {
     Schedule::each(|schedule| {
         let (mut sim, a, b) = two_apps(schedule);
