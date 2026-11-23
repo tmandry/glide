@@ -401,6 +401,75 @@ mod tests {
     }
 
     #[test]
+    fn it_ignores_the_focus_from_a_raise_a_later_focus_command_replaced() {
+        use Event::*;
+        use objc2_core_foundation::{CGPoint, CGSize};
+
+        use super::super::Command;
+        use crate::actor::layout::LayoutCommand;
+        use crate::model::Direction;
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space = SpaceId::new(1);
+        reactor.handle_event(ScreenParametersChanged {
+            frames: vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.))],
+            spaces: vec![Some(space)],
+
+            converter: CoordinateConverter::default(),
+            scale_factors: vec![2.0],
+            on_screen: Default::default(),
+        });
+
+        reactor.handle_event(ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(3),
+            Some(WindowId::new(1, 1)),
+            true,
+        ));
+        let move_right =
+            || Event::Command(Command::Layout(LayoutCommand::MoveFocus(Direction::Right)));
+        reactor.handle_event(move_right());
+        reactor.handle_event(move_right());
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 3)));
+
+        // The raise for the first command arrives after the second command.
+        reactor.handle_event(ApplicationMainWindowChanged(
+            1,
+            Some(WindowId::new(1, 2)),
+            Quiet::No,
+            Cause::Raise(1),
+        ));
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 3)));
+
+        // The user focuses the same window.
+        reactor.handle_event(ApplicationMainWindowChanged(
+            1,
+            Some(WindowId::new(1, 2)),
+            Quiet::No,
+            Cause::Other,
+        ));
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+
+        // Back and forth: an earlier raise of the window the last command
+        // asked for, and the raise for the command before it, land after it.
+        reactor.handle_event(move_right());
+        let move_left = Event::Command(Command::Layout(LayoutCommand::MoveFocus(Direction::Left)));
+        reactor.handle_event(move_left);
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+        let (_, last) = reactor.last_focus_request.unwrap();
+        for (idx, sequence_id) in [(2, last - 3), (3, last - 1)] {
+            reactor.handle_event(ApplicationMainWindowChanged(
+                1,
+                Some(WindowId::new(1, idx)),
+                Quiet::No,
+                Cause::Raise(sequence_id),
+            ));
+        }
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+    }
+
+    #[test]
     fn it_selects_main_window_when_space_is_enabled() {
         use Event::*;
         let mut apps = Apps::new();
