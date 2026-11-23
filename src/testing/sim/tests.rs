@@ -426,10 +426,27 @@ fn window_promoted_from_below_normal_layer_on_main_window_change_is_tiled() {
     });
 }
 
-// TODO: Fails once A1 is minimized, as in `apps::minimize_and_restore`. See
-// https://github.com/tmandry/glide/issues/209.
 #[test]
-#[ignore]
+fn restoring_a_window_leaves_its_apps_other_desktop_alone() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, a, .. } = TwoDesktops::new(schedule);
+        sim.minimize_window("A1");
+        sim.run();
+        sim.switch_desktop(2);
+        sim.run();
+        sim.open_window(a, "A3");
+        sim.run();
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+
+        sim.restore_window("A1");
+        sim.run();
+        assert_eq!(sim.current_desktop(), 1, "{schedule:?}");
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+    });
+}
+
+#[test]
 fn restoring_a_window_shows_its_desktop() {
     Schedule::each(|schedule| {
         let TwoDesktops { mut sim, .. } = TwoDesktops::new(schedule);

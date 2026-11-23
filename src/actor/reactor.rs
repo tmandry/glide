@@ -150,6 +150,8 @@ pub enum Event {
 
     // TODO: Consider replacing with WindowsOnScreenUpdated.
     WindowBecameVisible(WindowId),
+    /// Window minimize state changed (`true` when minimized, `false` when restored).
+    WindowMinimizedChanged(WindowId, bool),
     WindowDestroyed(WindowId),
     WindowTitleChanged(
         WindowId,
@@ -673,6 +675,37 @@ impl Reactor {
                 Some(_) => self.update_partial_window_server_info(on_screen),
                 None => self.update_complete_window_server_info(on_screen),
             },
+            // Skip layout updates while Mission Control is open; the layout
+            // reconciles when Mission Control closes.
+            Event::WindowMinimizedChanged(wid, minimized) if !self.expose_active => 'minimized: {
+                let Some(info) = self.layout_window_info(wid) else {
+                    break 'minimized;
+                };
+                let spaces: Vec<_> = self.screens.iter().flat_map(|screen| screen.space).collect();
+                if minimized {
+                    for &space in &spaces {
+                        self.send_layout_event(LayoutEvent::WindowSpaceChanged {
+                            wid,
+                            added: None,
+                            removed: Some(space),
+                            info: info.clone(),
+                        });
+                    }
+                } else if let Some(space) = self.layout_space_for_window(wid) {
+                    // If restoring switched spaces, the window has no layout
+                    // space until the space-change event arrives.
+                    self.send_layout_event(LayoutEvent::WindowSpaceChanged {
+                        wid,
+                        added: Some(space),
+                        removed: None,
+                        info,
+                    });
+                    if self.main_window() == Some(wid) {
+                        self.focus_main_window(spaces, wid);
+                    }
+                }
+            }
+            Event::WindowMinimizedChanged(..) => {}
             Event::WindowBecameVisible(wid) => {
                 self.add_window_if_untracked(wid, &mut animation_focus_wids);
             }
