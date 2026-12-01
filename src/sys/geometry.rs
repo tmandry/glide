@@ -107,6 +107,11 @@ impl CGSizeExt for ic::CGSize {
 pub trait CGRectExt {
     fn intersection(&self, other: &Self) -> Self;
     fn contains(&self, point: ic::CGPoint) -> bool;
+    /// Whether `other` lies entirely within this rect.
+    fn contains_rect(&self, other: &Self) -> bool;
+    /// Whether the two rects share some area. Rects that only touch at an edge
+    /// don't overlap.
+    fn overlaps(&self, other: &Self) -> bool;
     fn area(&self) -> f64;
     fn inset(&self, amount: f64) -> Self;
 }
@@ -126,6 +131,20 @@ impl CGRectExt for ic::CGRect {
     fn contains(&self, point: ic::CGPoint) -> bool {
         (self.min().x..=self.max().x).contains(&point.x)
             && (self.min().y..=self.max().y).contains(&point.y)
+    }
+
+    fn contains_rect(&self, other: &Self) -> bool {
+        other.min().x >= self.min().x
+            && other.min().y >= self.min().y
+            && other.max().x <= self.max().x
+            && other.max().y <= self.max().y
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.min().x < other.max().x
+            && other.min().x < self.max().x
+            && self.min().y < other.max().y
+            && other.min().y < self.max().y
     }
 
     fn area(&self) -> f64 {
@@ -190,6 +209,31 @@ impl<'de> DeserializeAs<'de, ic::CGRect> for CGRectDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ic::CGRect {
+        ic::CGRect {
+            origin: ic::CGPoint { x, y },
+            size: ic::CGSize { width, height },
+        }
+    }
+
+    #[test]
+    fn contains_rect() {
+        let outer = rect(0., 0., 100., 100.);
+        assert!(outer.contains_rect(&outer));
+        assert!(outer.contains_rect(&rect(10., 10., 50., 50.)));
+        assert!(!outer.contains_rect(&rect(60., 10., 50., 50.)));
+        assert!(!outer.contains_rect(&rect(-1., 0., 50., 50.)));
+    }
+
+    #[test]
+    fn overlaps() {
+        let a = rect(0., 0., 100., 100.);
+        assert!(a.overlaps(&rect(50., 50., 100., 100.)));
+        assert!(a.overlaps(&rect(10., 10., 10., 10.)));
+        assert!(!a.overlaps(&rect(100., 0., 100., 100.)));
+        assert!(!a.overlaps(&rect(0., 100., 100., 100.)));
+    }
 
     #[test]
     fn round_to_physical_retina() {
