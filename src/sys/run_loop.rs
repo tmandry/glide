@@ -128,9 +128,12 @@ mod tests {
             let wakeup = WakeupHandle::for_current_thread(0, move || {
                 println!("handler");
                 let _signaler = &drop_signaler;
+                // Read `shutdown` before notifying the test thread, which may
+                // set it as soon as it receives the notification.
+                let shutdown = handler_shutdown.load(Ordering::SeqCst);
                 handler_wakeups.fetch_add(1, Ordering::SeqCst);
                 handler_tx.send(None).unwrap();
-                if handler_shutdown.load(Ordering::SeqCst) {
+                if shutdown {
                     CFRunLoop::current().unwrap().stop();
                 }
                 println!("done");
