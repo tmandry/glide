@@ -796,6 +796,10 @@ impl Mac {
 
     // What a test can see. Nothing in the system has this view.
 
+    pub fn mission_control_open(&self) -> bool {
+        self.dock.mission_control
+    }
+
     pub fn ax_actions(&self) -> &[(Action, MissionControl)] {
         &self.ax_actions
     }
