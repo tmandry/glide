@@ -187,15 +187,6 @@ fn raises_across_apps_end_on_the_last_one() {
 }
 
 #[test]
-#[ignore]
-// TODO: Fails under Seeded(17), which needs `GLIDE_SIM_SEED_FACTOR=3`, for
-// [Right, Left, Right] with 15 steps between commands. The focus raise for the first command is reported as a user focus
-// change, and it reaches the reactor after the second command has moved the
-// selection on. It selects the first window again, so the third command starts
-// from the wrong window and the last window requested never gets the focus.
-// Fix by moving from the window Glide is focusing while commands come quickly,
-// and from the window with the keyboard focus once the two have disagreed for
-// long enough that the user can see it.
 fn raises_across_apps_with_time_between_end_on_the_last_one() {
     for directions in FOCUS_SEQUENCES {
         for gap in [1, 3, 7, 15, 40] {
