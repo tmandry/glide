@@ -76,11 +76,7 @@ fn two_windows(schedule: Schedule) -> Harness {
     sim
 }
 
-// TODO: Fails under GlideFirst. Glide hears about the minimized window but only
-// updates its list of visible windows, so the window stays in the layout. See
-// https://github.com/tmandry/glide/issues/209.
 #[test]
-#[ignore]
 fn minimize_and_restore() {
     Schedule::each(|schedule| {
         let mut sim = two_windows(schedule);
@@ -92,11 +88,37 @@ fn minimize_and_restore() {
         sim.scene().assert("A2").fills_screen();
         assert_eq!(sim.key_window().as_deref(), Some("A2"), "{schedule:?}");
 
+        // A restored window is laid out as a new window.
         sim.restore_window("A1");
         sim.run();
         assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
-        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+        sim.scene().assert("A2").left_of("A1").same_size_as("A1");
         assert_eq!(sim.key_window().as_deref(), Some("A1"), "{schedule:?}");
+    });
+}
+
+#[test]
+fn restoring_the_only_window_of_the_frontmost_app_selects_it() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 1);
+        let b = sim.launch_app("B");
+        sim.open_window(b, "B1");
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+        assert_eq!(sim.key_window().as_deref(), Some("A1"), "{schedule:?}");
+
+        sim.minimize_window("A1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["B1"], "{schedule:?}");
+
+        sim.restore_window("A1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "B1"], "{schedule:?}");
+        assert_eq!(sim.key_window().as_deref(), Some("A1"), "{schedule:?}");
+        assert_eq!(sim.selected().as_deref(), Some("A1"), "{schedule:?}");
     });
 }
 
@@ -162,6 +184,20 @@ fn a_dialog_opened_after_glide_starts_is_not_tiled() {
         sim.run();
         assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
         sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+    });
+}
+
+#[test]
+fn a_restored_dialog_stays_floating() {
+    Schedule::each(|schedule| {
+        let mut sim = dialog_and_two_windows(schedule);
+        sim.minimize_window("D");
+        sim.run();
+        sim.restore_window("D");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        let dialog = sim.scene().frame("D");
+        assert_eq!(dialog.size, CGSize::new(400., 300.), "{schedule:?}");
     });
 }
 
