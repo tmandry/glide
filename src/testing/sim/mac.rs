@@ -1,0 +1,841 @@
+// Copyright The Glide Authors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Deterministic model of the macOS processes that Glide talks to.
+//!
+//! [`Mac`] models the macOS side of the simulator: [`WindowServer`], [`Dock`],
+//! and each running [`App`]. Every process owns its own state, and only that
+//! process changes it. Processes affect one another only by sending a
+//! [`Message`], which enters the recipient's inbox (keyed by [`Process`]) and
+//! is handled later in the order chosen by the caller with [`Mac::step`].
+//!
+//! Three operations take effect immediately with no queued message:
+//!
+//! - User actions such as [`Mac::launch_app`], [`Mac::open_window`], and
+//!   [`Mac::switch_desktop`] are handled right away by one process.
+//! - Queries on [`WindowServer`] (through [`Mac::window_server`]) read its
+//!   state directly.
+//! - An app learns a new window's id directly from the window server in
+//!   [`WindowServer::new_window`].
+//!
+//! Accessibility requests through [`Mac::ax_request`] are synchronous for the
+//! caller: the target app first handles every [`Message`] already waiting in
+//! its inbox, then answers the request.
+//!
+//! A [`Notification`] is what an observer outside macOS (such as Glide) sees.
+//! This module has no knowledge of Glide. Choose which process steps next with
+//! [`Mac::step`] (inspect waiting processes with [`Mac::ready`]), and drain
+//! notifications with [`Mac::next_notification`].
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
+use accessibility::AXError;
+use accessibility_sys::{
+    kAXApplicationActivatedNotification, kAXApplicationDeactivatedNotification,
+    kAXFrontmostAttribute, kAXMainWindowAttribute, kAXMainWindowChangedNotification,
+    kAXPositionAttribute, kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute,
+    kAXStandardWindowSubrole, kAXSubroleAttribute, kAXTitleAttribute,
+    kAXUIElementDestroyedNotification, kAXWindowCreatedNotification, kAXWindowMovedNotification,
+    kAXWindowResizedNotification, kAXWindowRole, kAXWindowsAttribute,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+use crate::sys::app::pid_t;
+use crate::sys::ax::fake::{
+    self, ENHANCED_USER_INTERFACE_ATTRIBUTE, ElementId, FRAME_ATTRIBUTE, ObserverId, Request, Value,
+};
+use crate::sys::event::MouseState;
+use crate::sys::screen::SpaceId;
+use crate::sys::window_server::{WindowServerId, WindowServerInfo};
+
+/// A macOS process that is sent messages.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Process {
+    App(pid_t),
+    WindowServer,
+}
+
+/// A message from one macOS process to another.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    // To the window server.
+    /// From an app: put a new window on screen with this frame.
+    OrderIn(WindowServerId, CGRect),
+    /// From an app: the window is gone.
+    DestroyWindow(WindowServerId),
+    /// From an app: the window has this frame now.
+    SetFrame(WindowServerId, CGRect),
+    /// From an app: bring the window to the front.
+    OrderFront(WindowServerId),
+    /// Give the window the keyboard focus, activating its app.
+    MakeKey(WindowServerId),
+    /// From the Dock: show another desktop, counting from 1.
+    ShowDesktop(usize),
+    /// From the Dock: put the window on another desktop, counting from 1.
+    MoveToDesktop(WindowServerId, usize),
+    /// From the Dock: give the keyboard focus to the front window on the
+    /// desktop being shown.
+    FocusFrontWindow,
+
+    // To an app, from the window server.
+    Activate,
+    Deactivate,
+    /// One of the app's windows took the keyboard focus.
+    BecomeMain(WindowServerId),
+    /// One of the app's windows is now on the desktop being shown, or no
+    /// longer is.
+    WindowShown(WindowServerId, bool),
+}
+
+/// Something a process observing macOS is told.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notification {
+    /// Accessibility, from an app to one of its observers: the notification
+    /// `name` about `element`.
+    Ax {
+        pid: pid_t,
+        observer: ObserverId,
+        element: ElementId,
+        name: &'static str,
+    },
+    /// Accessibility, from the Dock: Mission Control opened or closed.
+    MissionControl(bool),
+    /// From the workspace notification center.
+    Workspace(WorkspaceNotification),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkspaceNotification {
+    AppLaunched(pid_t),
+    AppActivated(pid_t),
+    AppDeactivated(pid_t),
+    ActiveSpaceChanged,
+}
+
+/// Something a process was asked to do to a window through accessibility.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Wrote(String),
+    Raised(String),
+}
+
+/// Whether Mission Control was open when an [`Action`] was asked for.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MissionControl {
+    Open,
+    Closed,
+}
+
+/// Something a process sent while handling a message or a request.
+#[derive(Debug, Clone, PartialEq)]
+enum Sent {
+    Message(Process, Message),
+    Notification(Notification),
+}
+
+#[derive(Default)]
+struct Outbox(VecDeque<Sent>);
+
+impl Outbox {
+    fn send(&mut self, to: Process, message: Message) {
+        self.0.push_back(Sent::Message(to, message));
+    }
+
+    fn notify(&mut self, notification: Notification) {
+        self.0.push_back(Sent::Notification(notification));
+    }
+}
+
+/// The window server. It also stands for the system services that track the
+/// frontmost app and post workspace notifications.
+pub struct WindowServer {
+    screen: CGRect,
+    desktops: Vec<SpaceId>,
+    current: usize,
+    windows: BTreeMap<WindowServerId, ServerWindow>,
+    /// The windows that have been put on screen, front to back.
+    order: Vec<WindowServerId>,
+    frontmost: Option<pid_t>,
+    next_wsid: u32,
+}
+
+struct ServerWindow {
+    pid: pid_t,
+    frame: CGRect,
+    /// Unset until the window's app puts it on screen.
+    desktop: Option<SpaceId>,
+}
+
+impl WindowServer {
+    fn new(screen: CGRect, desktops: usize) -> WindowServer {
+        WindowServer {
+            screen,
+            desktops: (1..=desktops as u64).map(SpaceId::new).collect(),
+            current: 0,
+            windows: BTreeMap::new(),
+            order: Vec::new(),
+            frontmost: None,
+            next_wsid: 1,
+        }
+    }
+
+    /// Make a window for `pid`. It has no desktop or frame until the app puts
+    /// it on screen.
+    fn new_window(&mut self, pid: pid_t) -> WindowServerId {
+        let wsid = WindowServerId::new(self.next_wsid);
+        self.next_wsid += 1;
+        self.windows.insert(
+            wsid,
+            ServerWindow {
+                pid,
+                frame: CGRect::ZERO,
+                desktop: None,
+            },
+        );
+        wsid
+    }
+
+    fn launch(&mut self, pid: pid_t, out: &mut Outbox) {
+        out.notify(Notification::Workspace(WorkspaceNotification::AppLaunched(pid)));
+        self.activate(pid, out);
+    }
+
+    fn activate(&mut self, pid: pid_t, out: &mut Outbox) {
+        use WorkspaceNotification::*;
+        if self.frontmost == Some(pid) {
+            return;
+        }
+        if let Some(old) = self.frontmost.replace(pid) {
+            out.send(Process::App(old), Message::Deactivate);
+            out.notify(Notification::Workspace(AppDeactivated(old)));
+        }
+        out.send(Process::App(pid), Message::Activate);
+        out.notify(Notification::Workspace(AppActivated(pid)));
+    }
+
+    fn show_desktop(&mut self, index: usize, out: &mut Outbox) {
+        if index != self.current {
+            let (old, new) = (self.desktops[self.current], self.desktops[index]);
+            self.current = index;
+            for (&wsid, window) in &self.windows {
+                if window.desktop == Some(old) {
+                    out.send(Process::App(window.pid), Message::WindowShown(wsid, false));
+                } else if window.desktop == Some(new) {
+                    out.send(Process::App(window.pid), Message::WindowShown(wsid, true));
+                }
+            }
+            out.notify(Notification::Workspace(
+                WorkspaceNotification::ActiveSpaceChanged,
+            ));
+        }
+    }
+
+    fn handle(&mut self, message: Message, out: &mut Outbox) {
+        match message {
+            Message::OrderIn(wsid, frame) => {
+                let desktop = self.current_desktop();
+                let Some(window) = self.windows.get_mut(&wsid) else {
+                    return;
+                };
+                window.frame = frame;
+                window.desktop = Some(desktop);
+                out.send(Process::App(window.pid), Message::WindowShown(wsid, true));
+                self.order.insert(0, wsid);
+            }
+            Message::DestroyWindow(wsid) => {
+                self.windows.remove(&wsid);
+                self.order.retain(|&w| w != wsid);
+            }
+            Message::SetFrame(wsid, frame) => {
+                if let Some(window) = self.windows.get_mut(&wsid) {
+                    window.frame = frame;
+                }
+            }
+            Message::OrderFront(wsid) => {
+                let Some(window) = self.windows.get(&wsid) else {
+                    return;
+                };
+                let Some(at) = self.order.iter().position(|&w| w == wsid) else {
+                    return;
+                };
+                // The window goes in front of everything if its app is
+                // frontmost, and in front of its app's other windows if not.
+                let pid = window.pid;
+                let to = if self.frontmost == Some(pid) {
+                    0
+                } else {
+                    self.order.iter().position(|w| self.windows[w].pid == pid).unwrap()
+                };
+                self.order.remove(at);
+                self.order.insert(to, wsid);
+            }
+            Message::MakeKey(wsid) => {
+                let Some(window) = self.windows.get(&wsid) else {
+                    return;
+                };
+                let (pid, desktop) = (window.pid, window.desktop);
+                self.activate(pid, out);
+                // The desktop of the window with the keyboard focus is shown.
+                if let Some(index) = self.desktops.iter().position(|&d| Some(d) == desktop) {
+                    self.show_desktop(index, out);
+                }
+            }
+            Message::ShowDesktop(number) => self.show_desktop(number - 1, out),
+            Message::MoveToDesktop(wsid, number) => {
+                let desktop = self.desktops[number - 1];
+                let shown = desktop == self.current_desktop();
+                if let Some(window) = self.windows.get_mut(&wsid) {
+                    window.desktop = Some(desktop);
+                    out.send(Process::App(window.pid), Message::WindowShown(wsid, shown));
+                }
+            }
+            Message::FocusFrontWindow => {
+                let desktop = Some(self.current_desktop());
+                let Some(&front) = self.order.iter().find(|w| self.windows[w].desktop == desktop)
+                else {
+                    return;
+                };
+                let pid = self.windows[&front].pid;
+                self.activate(pid, out);
+                out.send(Process::App(pid), Message::BecomeMain(front));
+            }
+            Message::Activate
+            | Message::Deactivate
+            | Message::BecomeMain(_)
+            | Message::WindowShown(..) => {
+                unreachable!("{message:?} is for an app")
+            }
+        }
+    }
+
+    // What other processes can ask the window server.
+
+    pub fn screen(&self) -> CGRect {
+        self.screen
+    }
+
+    pub fn current_desktop(&self) -> SpaceId {
+        self.desktops[self.current]
+    }
+
+    /// The desktop being shown, counting from 1.
+    pub fn current_desktop_number(&self) -> usize {
+        self.current + 1
+    }
+
+    pub fn desktop(&self, number: usize) -> SpaceId {
+        self.desktops[number - 1]
+    }
+
+    pub fn info(&self, wsid: WindowServerId) -> Option<WindowServerInfo> {
+        let window = self.windows.get(&wsid)?;
+        Some(WindowServerInfo {
+            id: wsid,
+            pid: window.pid,
+            layer: 0,
+            frame: window.frame,
+            spaces: window.desktop.into_iter().collect(),
+        })
+    }
+
+    /// Every window on any desktop, including ones not on screen yet.
+    pub fn all_windows(&self) -> Vec<WindowServerInfo> {
+        let ordered = self.order.iter().copied();
+        let unordered = self.windows.keys().copied().filter(|w| !self.order.contains(w));
+        ordered.chain(unordered).filter_map(|w| self.info(w)).collect()
+    }
+
+    /// The windows on the desktop being shown, front to back.
+    ///
+    /// TODO: While Mission Control is open the real window server can list
+    /// windows from every desktop here. The model doesn't, because the window
+    /// server doesn't know Mission Control is open; only the Dock does.
+    pub fn windows_on_screen(&self) -> Vec<WindowServerInfo> {
+        let desktop = Some(self.current_desktop());
+        self.order
+            .iter()
+            .filter(|w| self.windows[w].desktop == desktop)
+            .filter_map(|&w| self.info(w))
+            .collect()
+    }
+}
+
+/// The Dock, which runs Mission Control and switches desktops. It only acts on
+/// what the user does, so it has no inbox.
+#[derive(Default)]
+pub struct Dock {
+    mission_control: bool,
+}
+
+pub struct App {
+    pid: pid_t,
+    name: String,
+    /// The app's windows on every desktop, oldest first.
+    windows: Vec<AppWindow>,
+    main_window: Option<WindowServerId>,
+    /// Whether the app has been told it is frontmost.
+    active: bool,
+    enhanced_user_interface: bool,
+    /// The notifications observers asked for, each on one element.
+    observers: Vec<(ObserverId, ElementId, &'static str)>,
+}
+
+struct AppWindow {
+    id: WindowServerId,
+    title: String,
+    frame: CGRect,
+    /// Whether the app has been told the window is on the desktop being
+    /// shown. Accessibility only lists the app's windows that are.
+    shown: bool,
+}
+
+fn element(wsid: WindowServerId) -> ElementId {
+    ElementId::Window(wsid.0)
+}
+
+impl App {
+    /// Send `name` about `subject` to the observers that asked for it on
+    /// `registered_on`.
+    fn notify(
+        &self,
+        registered_on: ElementId,
+        name: &'static str,
+        subject: ElementId,
+        out: &mut Outbox,
+    ) {
+        for &(observer, on, wanted) in &self.observers {
+            if on == registered_on && wanted == name {
+                out.notify(Notification::Ax {
+                    pid: self.pid,
+                    observer,
+                    element: subject,
+                    name,
+                });
+            }
+        }
+    }
+
+    fn set_main_window(&mut self, wsid: Option<WindowServerId>, out: &mut Outbox) {
+        if self.main_window != wsid {
+            self.main_window = wsid;
+            let subject = wsid.map_or(ElementId::Application, element);
+            self.notify(
+                ElementId::Application,
+                kAXMainWindowChangedNotification,
+                subject,
+                out,
+            );
+        }
+    }
+
+    /// Show a new window, which becomes the main window.
+    fn open_window(&mut self, id: WindowServerId, title: &str, out: &mut Outbox) {
+        let offset = 30.0 * f64::from(id.0);
+        let frame = CGRect::new(CGPoint::new(offset, offset), CGSize::new(400.0, 300.0));
+        self.windows.push(AppWindow {
+            id,
+            title: title.to_owned(),
+            frame,
+            // The app puts the window on the desktop it believes is shown.
+            // When the window server handles the `OrderIn`, it tells the app
+            // with `WindowShown` where the window really went.
+            shown: true,
+        });
+        self.notify(
+            ElementId::Application,
+            kAXWindowCreatedNotification,
+            element(id),
+            out,
+        );
+        self.set_main_window(Some(id), out);
+        out.send(Process::WindowServer, Message::OrderIn(id, frame));
+    }
+
+    /// Close a window. The most recent remaining window becomes the main
+    /// window.
+    fn close_window(&mut self, wsid: WindowServerId, out: &mut Outbox) {
+        self.windows.retain(|w| w.id != wsid);
+        self.notify(
+            element(wsid),
+            kAXUIElementDestroyedNotification,
+            element(wsid),
+            out,
+        );
+        self.observers.retain(|&(_, on, _)| on != element(wsid));
+        if self.main_window == Some(wsid) {
+            self.set_main_window(self.windows.last().map(|w| w.id), out);
+        }
+        out.send(Process::WindowServer, Message::DestroyWindow(wsid));
+    }
+
+    fn handle(&mut self, message: Message, out: &mut Outbox) {
+        let app = ElementId::Application;
+        match message {
+            Message::Activate => {
+                self.active = true;
+                self.notify(app, kAXApplicationActivatedNotification, app, out);
+            }
+            Message::Deactivate => {
+                self.active = false;
+                self.notify(app, kAXApplicationDeactivatedNotification, app, out);
+            }
+            Message::BecomeMain(wsid) => {
+                if self.windows.iter().any(|w| w.id == wsid) {
+                    self.set_main_window(Some(wsid), out);
+                }
+            }
+            Message::WindowShown(wsid, shown) => {
+                if let Some(window) = self.windows.iter_mut().find(|w| w.id == wsid) {
+                    window.shown = shown;
+                }
+            }
+            _ => unreachable!("{message:?} is for the window server"),
+        }
+    }
+
+    fn window_mut(&mut self, id: u32) -> Result<&mut AppWindow, AXError> {
+        self.windows.iter_mut().find(|w| w.id.0 == id).ok_or(AXError::InvalidUIElement)
+    }
+
+    /// Answer an accessibility request. `Ok(None)` is an attribute with no
+    /// value.
+    #[allow(non_upper_case_globals)]
+    fn ax(&mut self, request: Request, out: &mut Outbox) -> Result<Option<Value>, AXError> {
+        use ElementId::{Application, Window};
+        let value = match request {
+            Request::Attribute(Application, name) => match &*name {
+                kAXRoleAttribute => Value::String("AXApplication".into()),
+                kAXWindowsAttribute => {
+                    let shown = self.windows.iter().filter(|w| w.shown);
+                    Value::Elements(shown.map(|w| element(w.id)).collect())
+                }
+                kAXMainWindowAttribute => {
+                    return Ok(self.main_window.map(element).map(Value::Element));
+                }
+                kAXFrontmostAttribute => Value::Bool(self.active),
+                ENHANCED_USER_INTERFACE_ATTRIBUTE => Value::Bool(self.enhanced_user_interface),
+                _ => return Err(AXError::AttributeUnsupported),
+            },
+            Request::Attribute(Window(id), name) => {
+                let window = self.window_mut(id)?;
+                match &*name {
+                    kAXRoleAttribute => Value::String(kAXWindowRole.into()),
+                    kAXSubroleAttribute => Value::String(kAXStandardWindowSubrole.into()),
+                    kAXTitleAttribute => Value::String(window.title.clone()),
+                    kAXPositionAttribute => Value::Point(window.frame.origin),
+                    kAXSizeAttribute => Value::Size(window.frame.size),
+                    FRAME_ATTRIBUTE => Value::Rect(window.frame),
+                    _ => return Err(AXError::AttributeUnsupported),
+                }
+            }
+            Request::SetAttribute(Application, name, Value::Bool(enabled))
+                if name == ENHANCED_USER_INTERFACE_ATTRIBUTE =>
+            {
+                self.enhanced_user_interface = enabled;
+                return Ok(None);
+            }
+            Request::SetAttribute(Window(id), name, value) => {
+                let window = self.window_mut(id)?;
+                let old = window.frame;
+                let notification = match (&*name, value) {
+                    (kAXPositionAttribute, Value::Point(origin)) => {
+                        window.frame.origin = origin;
+                        kAXWindowMovedNotification
+                    }
+                    (kAXSizeAttribute, Value::Size(size)) => {
+                        window.frame.size = size;
+                        kAXWindowResizedNotification
+                    }
+                    _ => return Err(AXError::AttributeUnsupported),
+                };
+                let (wsid, frame) = (window.id, window.frame);
+                if frame != old {
+                    out.send(Process::WindowServer, Message::SetFrame(wsid, frame));
+                    self.notify(Window(id), notification, Window(id), out);
+                }
+                return Ok(None);
+            }
+            Request::SetAttribute(..) => return Err(AXError::AttributeUnsupported),
+            Request::IsSettable(Window(id), name) => {
+                self.window_mut(id)?;
+                Value::Bool(matches!(&*name, kAXPositionAttribute | kAXSizeAttribute))
+            }
+            Request::IsSettable(..) => return Err(AXError::AttributeUnsupported),
+            Request::PerformAction(Window(id), name) if name == kAXRaiseAction => {
+                let wsid = self.window_mut(id)?.id;
+                self.set_main_window(Some(wsid), out);
+                out.send(Process::WindowServer, Message::OrderFront(wsid));
+                return Ok(None);
+            }
+            Request::PerformAction(..) => return Err(AXError::ActionUnsupported),
+            Request::WindowId(Window(id)) => Value::Number(self.window_mut(id)?.id.0),
+            Request::WindowId(Application) => return Err(AXError::IllegalArgument),
+            Request::AddNotification(observer, on, name) => {
+                if let Window(id) = on {
+                    self.window_mut(id)?;
+                }
+                if self.observers.contains(&(observer, on, name)) {
+                    return Err(AXError::NotificationAlreadyRegistered);
+                }
+                self.observers.push((observer, on, name));
+                return Ok(None);
+            }
+            Request::RemoveNotification(observer, on, name) => {
+                let before = self.observers.len();
+                self.observers.retain(|&registered| registered != (observer, on, name));
+                if self.observers.len() == before {
+                    return Err(AXError::NotificationNotRegistered);
+                }
+                return Ok(None);
+            }
+        };
+        Ok(Some(value))
+    }
+}
+
+pub struct Mac {
+    window_server: WindowServer,
+    dock: Dock,
+    apps: BTreeMap<pid_t, App>,
+    next_pid: pid_t,
+    out: Outbox,
+    inboxes: BTreeMap<Process, VecDeque<Message>>,
+    notifications: VecDeque<Notification>,
+    /// What apps were asked to do to windows through accessibility, with
+    /// whether Mission Control was open at the time.
+    ax_actions: Vec<(Action, MissionControl)>,
+}
+
+impl Mac {
+    pub fn new(screen: CGRect, desktops: usize) -> Mac {
+        Mac {
+            window_server: WindowServer::new(screen, desktops),
+            dock: Dock::default(),
+            apps: BTreeMap::new(),
+            next_pid: 1,
+            out: Outbox::default(),
+            inboxes: BTreeMap::new(),
+            notifications: VecDeque::new(),
+            ax_actions: Vec::new(),
+        }
+    }
+
+    // What the user does.
+
+    /// Launch an app and make it frontmost.
+    pub fn launch_app(&mut self, name: &str) -> pid_t {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.apps.insert(
+            pid,
+            App {
+                pid,
+                name: name.to_owned(),
+                windows: Vec::new(),
+                main_window: None,
+                active: false,
+                enhanced_user_interface: false,
+                observers: Vec::new(),
+            },
+        );
+        self.window_server.launch(pid, &mut self.out);
+        self.route();
+        pid
+    }
+
+    /// Have an app open a window.
+    pub fn open_window(&mut self, pid: pid_t, title: &str) -> WindowServerId {
+        let wsid = self.window_server.new_window(pid);
+        let app = self.apps.get_mut(&pid).expect("app is not running");
+        app.open_window(wsid, title, &mut self.out);
+        self.route();
+        wsid
+    }
+
+    pub fn close_window(&mut self, wsid: WindowServerId) {
+        let app = self
+            .apps
+            .values_mut()
+            .find(|app| app.windows.iter().any(|w| w.id == wsid))
+            .expect("window does not exist");
+        app.close_window(wsid, &mut self.out);
+        self.route();
+    }
+
+    pub fn open_mission_control(&mut self) {
+        assert!(!self.dock.mission_control, "Mission Control is already open");
+        self.dock.mission_control = true;
+        self.out.notify(Notification::MissionControl(true));
+        self.route();
+    }
+
+    pub fn close_mission_control(&mut self) {
+        assert!(self.dock.mission_control, "Mission Control is not open");
+        self.dock.mission_control = false;
+        self.out.notify(Notification::MissionControl(false));
+        self.out.send(Process::WindowServer, Message::FocusFrontWindow);
+        self.route();
+    }
+
+    /// Show another desktop, counting from 1. Outside Mission Control this
+    /// gives the keyboard focus to the front window there.
+    pub fn switch_desktop(&mut self, number: usize) {
+        self.out.send(Process::WindowServer, Message::ShowDesktop(number));
+        if !self.dock.mission_control {
+            self.out.send(Process::WindowServer, Message::FocusFrontWindow);
+        }
+        self.route();
+    }
+
+    /// Drag a window onto another desktop in Mission Control.
+    pub fn drag_window_to_desktop(&mut self, wsid: WindowServerId, number: usize) {
+        assert!(self.dock.mission_control, "Mission Control is not open");
+        self.out.send(Process::WindowServer, Message::MoveToDesktop(wsid, number));
+        self.route();
+    }
+
+    // Delivery.
+
+    /// Put what was sent where it goes.
+    fn route(&mut self) {
+        while let Some(sent) = self.out.0.pop_front() {
+            match sent {
+                Sent::Message(to, message) => {
+                    self.inboxes.entry(to).or_default().push_back(message)
+                }
+                Sent::Notification(notification) => self.notifications.push_back(notification),
+            }
+        }
+    }
+
+    /// The processes with a message waiting.
+    pub fn ready(&self) -> impl Iterator<Item = Process> + '_ {
+        self.inboxes.iter().filter(|(_, inbox)| !inbox.is_empty()).map(|(&p, _)| p)
+    }
+
+    /// Have `process` handle its next message. Return false if it has none.
+    pub fn step(&mut self, process: Process) -> bool {
+        let Some(message) = self.inboxes.get_mut(&process).and_then(|inbox| inbox.pop_front())
+        else {
+            return false;
+        };
+        match process {
+            Process::WindowServer => self.window_server.handle(message, &mut self.out),
+            Process::App(pid) => {
+                if let Some(app) = self.apps.get_mut(&pid) {
+                    app.handle(message, &mut self.out);
+                }
+            }
+        }
+        self.route();
+        true
+    }
+
+    /// Take the next notification for a process outside macOS.
+    pub fn next_notification(&mut self) -> Option<Notification> {
+        self.notifications.pop_front()
+    }
+
+    // What a process outside macOS can do.
+
+    pub fn window_server(&self) -> &WindowServer {
+        &self.window_server
+    }
+
+    /// Send the window server a message.
+    pub fn send_window_server(&mut self, message: Message) {
+        self.out.send(Process::WindowServer, message);
+        self.route();
+    }
+
+    /// Send an app an accessibility request and wait for the reply.
+    ///
+    /// TODO: A real request fails if the app takes too long to reply. Let
+    /// the caller make a request fail that way.
+    pub fn ax_request(&mut self, pid: pid_t, request: Request) -> Result<Option<Value>, AXError> {
+        if !self.apps.contains_key(&pid) {
+            return Err(AXError::CannotComplete);
+        }
+        // The app gets to the request after what is already in its inbox.
+        while self.step(Process::App(pid)) {}
+
+        let app = self.apps.get_mut(&pid).unwrap();
+        let action: Option<(fn(String) -> Action, u32)> = match &request {
+            Request::SetAttribute(ElementId::Window(id), ..) => Some((Action::Wrote, *id)),
+            Request::PerformAction(ElementId::Window(id), _) => Some((Action::Raised, *id)),
+            _ => None,
+        };
+        if let Some((action, id)) = action
+            && let Some(window) = app.windows.iter().find(|w| w.id.0 == id)
+        {
+            let mission_control = if self.dock.mission_control {
+                MissionControl::Open
+            } else {
+                MissionControl::Closed
+            };
+            self.ax_actions.push((action(window.title.clone()), mission_control));
+        }
+        let reply = app.ax(request, &mut self.out);
+        self.route();
+        reply
+    }
+
+    pub fn bundle_id(&self, pid: pid_t) -> Option<String> {
+        self.apps.get(&pid).map(|app| format!("com.example.{}", app.name))
+    }
+
+    pub fn app_name(&self, pid: pid_t) -> Option<&str> {
+        self.apps.get(&pid).map(|app| &*app.name)
+    }
+
+    pub fn apps(&self) -> impl Iterator<Item = pid_t> + '_ {
+        self.apps.keys().copied()
+    }
+
+    // What a test can see. Nothing in the system has this view.
+
+    pub fn ax_actions(&self) -> &[(Action, MissionControl)] {
+        &self.ax_actions
+    }
+
+    pub fn clear_ax_actions(&mut self) {
+        self.ax_actions.clear();
+    }
+
+    pub fn title(&self, wsid: WindowServerId) -> Option<&str> {
+        let mut windows = self.apps.values().flat_map(|app| &app.windows);
+        windows.find(|w| w.id == wsid).map(|w| &*w.title)
+    }
+
+    pub fn window_titled(&self, title: &str) -> WindowServerId {
+        let mut matches =
+            self.apps.values().flat_map(|app| &app.windows).filter(|w| w.title == title);
+        let window = matches.next().unwrap_or_else(|| panic!("no window titled {title}"));
+        assert!(matches.next().is_none(), "more than one window titled {title}");
+        window.id
+    }
+}
+
+/// Connects the fake accessibility interface to a [`Mac`].
+pub struct System(pub Rc<RefCell<Mac>>);
+
+impl fake::System for System {
+    fn ax_request(&self, pid: pid_t, request: Request) -> Result<Option<Value>, AXError> {
+        self.0.borrow_mut().ax_request(pid, request)
+    }
+
+    fn make_key_window(&self, _pid: pid_t, wsid: WindowServerId) -> Result<(), ()> {
+        self.0.borrow_mut().send_window_server(Message::MakeKey(wsid));
+        Ok(())
+    }
+
+    fn bundle_id(&self, pid: pid_t) -> Option<String> {
+        self.0.borrow().bundle_id(pid)
+    }
+
+    fn mouse_state(&self) -> MouseState {
+        MouseState::Up
+    }
+}

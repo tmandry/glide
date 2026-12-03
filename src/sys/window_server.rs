@@ -8,25 +8,24 @@ use std::ptr;
 
 use accessibility::AXUIElement;
 use accessibility_sys::pid_t;
-use core_graphics::base::CGError;
 use objc2_app_kit::NSWindow;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFIndex, CFNumber, CFRetained, CFString, CFType, CGPoint,
     CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
+    CGError, CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
     CGWindowListCreateDescriptionFromArray, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
     kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::MainThreadMarker;
 use serde::{Deserialize, Serialize};
-use sorted_vec::SortedVec;
+use sorted_vec::SortedSet;
 use static_assertions::assert_not_impl_any;
 use tracing::warn;
 
 use super::geometry::CGRectDef;
-use super::screen::CoordinateConverter;
+use super::screen::{self, CoordinateConverter, SpaceId};
 use crate::sys::app::ProcessSerialNumber;
 
 /// The window ID used by the window server.
@@ -63,6 +62,12 @@ impl WindowId {
     #[cfg(test)]
     pub(crate) fn new(pid: pid_t, idx: u32) -> WindowId {
         Self::with_manual_index(pid, idx)
+    }
+
+    /// Return the index this id was made with, without its manual index flag.
+    #[cfg(test)]
+    pub(crate) fn manual_index(&self) -> u32 {
+        self.idx.get() & !MANUAL_INDEX_MASK
     }
 
     /// Makes an id for a window that has no window server id, using an index
@@ -121,6 +126,8 @@ pub struct WindowServerInfo {
     pub layer: i32,
     #[serde(with = "CGRectDef")]
     pub frame: CGRect,
+    #[serde(default)]
+    pub spaces: Vec<SpaceId>,
 }
 
 /// A snapshot of windows currently visible on screen from the window server.
@@ -194,11 +201,13 @@ fn make_info(
     if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&frame_dict), &mut frame) } {
         return None;
     }
+    let id = WindowServerId(id.try_into().ok()?);
     Some(WindowServerInfo {
-        id: WindowServerId(id.try_into().ok()?),
+        id,
         pid: pid.try_into().ok()?,
         layer,
         frame,
+        spaces: screen::window_spaces(id),
     })
 }
 
@@ -262,7 +271,7 @@ unsafe extern "C" {
 pub fn get_front_process_pid() -> Option<pid_t> {
     let mut psn = ProcessSerialNumber::default();
     // SAFETY: The out parameter is a valid pointer.
-    if unsafe { _SLPSGetFrontProcess(&mut psn) } != 0 {
+    if unsafe { _SLPSGetFrontProcess(&mut psn) } != CGError::Success {
         return None;
     }
     psn.pid().ok()
@@ -279,7 +288,7 @@ pub fn get_key_focus_pid() -> Option<pid_t> {
     let mut psn = ProcessSerialNumber::default();
     let mut is_front = 0;
     // SAFETY: Both out parameters are valid pointers.
-    if unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut is_front) } != 0 {
+    if unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut is_front) } != CGError::Success {
         return None;
     }
     psn.pid().ok()
@@ -302,7 +311,13 @@ pub fn make_key_window(pid: pid_t, wsid: WindowServerId) -> Result<(), ()> {
     event2[0x08] = 0x02;
 
     let psn = ProcessSerialNumber::for_pid(pid)?;
-    let check = |err| if err == 0 { Ok(()) } else { Err(()) };
+    let check = |err| {
+        if err == CGError::Success {
+            Ok(())
+        } else {
+            Err(())
+        }
+    };
     unsafe {
         check(_SLPSSetFrontProcessWithOptions(&psn, wsid.0, kCPSUserGenerated))?;
         check(SLPSPostEventRecordTo(&psn, event1.as_ptr()))?;
@@ -378,7 +393,7 @@ type SkylightNotifierCallback = extern "C-unwind" fn(
 /// events. This uses private APIs.
 pub struct SkylightConnection {
     cid: SLSConnectionID,
-    window_list: SortedVec<WindowServerId>,
+    window_list: SortedSet<WindowServerId>,
     _phantom: PhantomData<*mut ()>,
 }
 assert_not_impl_any!(SkylightConnection: Send, Sync);
@@ -387,13 +402,16 @@ impl SkylightConnection {
     pub fn new(_mtm: MainThreadMarker) -> Self {
         Self {
             cid: SLSDefaultConnectionForThread(),
-            window_list: SortedVec::new(),
+            window_list: SortedSet::new(),
             _phantom: PhantomData,
         }
     }
 
     pub fn add_window(&mut self, wsid: WindowServerId) -> Result<(), CGError> {
-        self.window_list.insert(wsid);
+        // Apps can hand out a new accessibility element for a window that is
+        // already registered. SkyLight rejects lists of more than 1024
+        // windows, so keep each window in the list once.
+        self.window_list.find_or_insert(wsid);
         self.update_windows()
     }
 
@@ -435,7 +453,11 @@ pub struct SkylightNotifier {
 }
 
 fn check(err: CGError) -> Result<(), CGError> {
-    if err == 0 { Ok(()) } else { Err(err) }
+    if err == CGError::Success {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 /// Reads the payload of a window server notification.
@@ -502,9 +524,9 @@ impl Drop for SkylightNotifier {
             self.internal_callback,
             self.event,
             self.callback.cast(),
-        ) && e != 0
+        ) && e != CGError::Success
         {
-            warn!("Failed to release SLS connection {cid}: {e}", cid = self.cid);
+            warn!("Failed to release SLS connection {cid}: {e:?}", cid = self.cid);
             return; // so we don't free data referred to by the callback
         }
         // SAFETY: destruct<F> takes a pointer to F.
@@ -572,9 +594,9 @@ impl Drop for GlobalNotifier {
     fn drop(&mut self) {
         #[allow(irrefutable_let_patterns)]
         if let e = SLSRemoveNotifyProc(self.internal_callback, self.event, self.callback.cast())
-            && e != 0
+            && e != CGError::Success
         {
-            warn!("Failed to remove notify proc for event {}: {e}", self.event);
+            warn!("Failed to remove notify proc for event {}: {e:?}", self.event);
             return; // so we don't free data referred to by the callback
         }
         // SAFETY: destruct<F> takes a pointer to F.

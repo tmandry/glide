@@ -91,7 +91,11 @@ pub enum Event {
     /// of SpaceId to window list, and Reactor would maintain a list per
     /// space. Then we can update the windows on screen for the space before
     /// sending SpaceChanged.
-    SpaceChanged(Vec<Option<SpaceId>>, WindowsOnScreen),
+    SpaceChanged(
+        Vec<Option<SpaceId>>,
+        WindowsOnScreen,
+        #[serde(default)] ExposeActive,
+    ),
 
     /// All running apps at launch have been registered.
     StartupComplete,
@@ -126,7 +130,14 @@ pub enum Event {
         new: Vec<(WindowId, WindowInfo)>,
         known_visible: Vec<WindowId>,
     },
-    WindowCreated(WindowId, WindowInfo, MouseState),
+    /// A window was created. The window server info is included when the
+    /// window server knows the window, even if it is not on screen yet.
+    WindowCreated(
+        WindowId,
+        WindowInfo,
+        MouseState,
+        #[serde(default)] Option<WindowServerInfo>,
+    ),
 
     /// Updated list of windows visible on screen from the window server.
     ///
@@ -140,6 +151,11 @@ pub enum Event {
     // TODO: Consider replacing with WindowsOnScreenUpdated.
     WindowBecameVisible(WindowId),
     WindowDestroyed(WindowId),
+    /// Window was moved or resized.
+    ///
+    /// We check if the mouse is held down to detect an entered drag. We can't
+    /// wait for the mouse actor to tell us because that event could come in
+    /// late.
     WindowFrameChanged(
         WindowId,
         #[serde(with = "CGRectDef")] CGRect,
@@ -217,6 +233,9 @@ pub enum Event {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Requested(pub bool);
 
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct ExposeActive(pub bool);
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum Command {
@@ -250,6 +269,7 @@ pub struct Reactor {
     active_screen_idx: Option<u16>,
     main_window_tracker: MainWindowTracker,
     in_drag: bool,
+    expose_active: bool,
     /// The window the user is currently resizing with the mouse, if any.
     ///
     /// We don't write frames to this window until the resize ends, since a
@@ -446,6 +466,7 @@ impl Reactor {
             active_screen_idx: None,
             main_window_tracker: MainWindowTracker::default(),
             in_drag: false,
+            expose_active: false,
             resizing_window: None,
             frame_attempts: HashMap::default(),
             record,
@@ -631,12 +652,15 @@ impl Reactor {
             Event::WindowsDiscovered { pid, new, known_visible } => {
                 self.on_windows_discovered(pid, new, known_visible, now);
             }
-            Event::WindowCreated(wid, window, mouse_state) => {
+            Event::WindowCreated(wid, window, mouse_state, server_info) => {
                 // TODO: It's possible for a window to be on multiple spaces
                 // or move spaces. (Add a test)
                 // FIXME: We assume all windows are on the main screen.
                 if let Some(wsid) = window.sys_id {
                     self.window_ids.insert(wsid, wid);
+                }
+                if let Some(info) = server_info {
+                    self.window_server_info.insert(info.id, info);
                 }
                 self.windows.insert(wid, window.clone().into());
                 if mouse_state == MouseState::Down {
@@ -651,8 +675,7 @@ impl Reactor {
             },
             Event::WindowBecameVisible(wid) => {
                 if self.window_is_tracked(wid)
-                    && let Some(window) = self.windows.get(&wid)
-                    && let Some(space) = self.best_space_for_window(&window.frame_monotonic)
+                    && let Some(space) = self.layout_space_for_window(wid)
                     && let Some(info) = self.layout_window_info(wid)
                 {
                     animation_focus_wids.push(wid);
@@ -660,9 +683,9 @@ impl Reactor {
                 }
             }
             Event::WindowDestroyed(wid) => {
-                self.layout.cancel_interactive_state();
-                self.in_drag = false;
-                self.resizing_window = None;
+                if self.resizing_window == Some(wid) {
+                    self.resizing_window = None;
+                }
                 if self.windows.remove(&wid).is_none() {
                     warn!("Got destroyed event for unknown window {wid:?}");
                 }
@@ -679,10 +702,11 @@ impl Reactor {
                 return;
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
-                if mouse_state == Some(MouseState::Up) {
-                    // The button is up, so any resize we were holding off on is
-                    // over, even if we never saw the MouseUp event.
-                    self.resizing_window = None;
+                // The button is up, so any resize we were holding off on is
+                // over, even if we never saw the MouseUp event.
+                let resize_ended = mouse_state == Some(MouseState::Up);
+                if resize_ended {
+                    self.end_user_resize();
                 }
                 let window = self.windows.get_mut(&wid).unwrap();
                 if last_seen != window.last_sent_txid {
@@ -708,14 +732,24 @@ impl Reactor {
                 if let Some(old) = old_screen
                     && let Some(new) = new_screen
                     && old != new
-                    && let Some(info) = self.layout_window_info(wid)
                 {
-                    self.send_layout_event(LayoutEvent::WindowSpaceChanged {
-                        wid,
-                        added: self.screens[new].space,
-                        removed: self.screens[old].space,
-                        info,
-                    });
+                    // The window server moves the window to the space on its
+                    // new screen. Forget the cached spaces until it reports
+                    // them again.
+                    if let Some(info) = self.windows[&wid]
+                        .window_server_id
+                        .and_then(|wsid| self.window_server_info.get_mut(&wsid))
+                    {
+                        info.spaces.clear();
+                    }
+                    if let Some(info) = self.layout_window_info(wid) {
+                        self.send_layout_event(LayoutEvent::WindowSpaceChanged {
+                            wid,
+                            added: self.screens[new].space,
+                            removed: self.screens[old].space,
+                            info,
+                        });
+                    }
                 }
                 if old_frame.size != new_frame.size {
                     let screens = self
@@ -733,7 +767,11 @@ impl Reactor {
                     if mouse_state == Some(MouseState::Down) {
                         self.resizing_window = Some(wid);
                     }
-                    is_resize = true;
+                    // A resize still under the mouse suppresses the viewport
+                    // update, since following the selection mid-drag fights
+                    // the user. The last frame of the drag has to get one, or
+                    // the column it grew past the screen edge stays there.
+                    is_resize = !resize_ended;
                 } else if mouse_state == Some(MouseState::Down) {
                     self.in_drag = true;
                 }
@@ -785,9 +823,27 @@ impl Reactor {
                 self.group_indicators_tx
                     .send(group_bars::Event::ScreenParametersChanged(spaces, converter));
             }
-            Event::SpaceChanged(spaces, on_screen) => {
-                let visible_window_order = on_screen.visible.clone();
-                self.update_complete_window_server_info(on_screen);
+            Event::SpaceChanged(spaces, on_screen, expose_active) => {
+                if expose_active.0 && !self.expose_active {
+                    self.finish_animation();
+                }
+                self.expose_active = expose_active.0;
+                info!(?self.expose_active, "space changed");
+                if self.expose_active {
+                    // In Expose, the visible list is useless; it can contain
+                    // all windows. The updated WindowServerInfo is still useful
+                    // though, especially for noticing when windows were moved
+                    // between spaces.
+                    //
+                    // For now, we just update the info and return. SpaceManager
+                    // sends another SpaceChanged event after exiting Expose so
+                    // we can update the remaining state below.
+                    let potentially_all_or_no_windows = on_screen;
+                    self.window_server_info.extend(
+                        potentially_all_or_no_windows.info.into_iter().map(|info| (info.id, info)),
+                    );
+                    return;
+                }
                 if spaces.len() != self.screens.len() {
                     warn!(
                         "Ignoring space change event: we have {} spaces, but {} screens",
@@ -796,12 +852,22 @@ impl Reactor {
                     );
                     return;
                 }
-                self.layout.cancel_interactive_state();
-                self.in_drag = false;
-                self.resizing_window = None;
-                info!("space changed");
                 for (space, screen) in spaces.iter().zip(&mut self.screens) {
                     screen.space = *space;
+                }
+                let visible_window_order = on_screen.visible.clone();
+                self.update_complete_window_server_info(on_screen);
+                self.layout.cancel_interactive_state();
+                self.resizing_window = None;
+                // Drop windows that left these spaces before SpaceExposed
+                // raises them. A window moved to another space in Mission
+                // Control would otherwise be raised, switching to its space.
+                let laid_out: Vec<_> = (self.screens.iter())
+                    .flat_map(|screen| screen.space)
+                    .filter(|&space| self.layout.has_layout(space))
+                    .collect();
+                for pid in self.apps.keys().copied().collect::<Vec<_>>() {
+                    self.update_app_windows_on_screen(pid, &laid_out);
                 }
                 let response = self
                     .screens
@@ -831,67 +897,47 @@ impl Reactor {
                 self.update_visible_windows();
             }
             Event::LeftMouseDown(point) => {
-                if let Some(screen) = self.active_screen()
+                if let Some(&screen) = self.active_screen()
                     && let Some(space) = screen.space
+                    // A press on a window edge starts the app's own resize,
+                    // which the layout picks up as a WindowResized event. Only
+                    // a press inside the window begins a drag.
+                    && !self.layout.is_on_scroll_resize_edge(
+                        space,
+                        point,
+                        screen.frame,
+                        &self.config,
+                        now,
+                    )
+                    && let Some((wid, node)) = self.layout.hit_test_scroll_window(
+                        space,
+                        point,
+                        screen.frame,
+                        &self.config,
+                        now,
+                    )
                 {
-                    if let Some((col, win, edges)) = self.layout.hit_test_scroll_edges(
-                        space,
-                        point,
-                        screen.frame,
-                        &self.config,
-                        now,
-                    ) {
-                        self.layout.begin_interactive_resize(col, win, edges, point);
-                        self.in_drag = true;
-                    } else if let Some((wid, node)) = self.layout.hit_test_scroll_window(
-                        space,
-                        point,
-                        screen.frame,
-                        &self.config,
-                        now,
-                    ) {
-                        self.layout.begin_interactive_move(space, wid, node, point);
-                        self.in_drag = true;
-                    }
+                    self.layout.begin_interactive_move(space, wid, node, point);
+                    self.in_drag = true;
                 }
             }
             Event::LeftMouseDragged(point) => {
-                if let Some(&screen) = self.active_screen() {
-                    if screen.space.is_some() {
-                        if self.layout.update_interactive_resize(point, screen.frame) {
-                            self.update_layout(&[], true, now);
-                        } else if self.layout.update_interactive_move(
-                            point,
-                            screen.frame,
-                            &self.config,
-                            now,
-                        ) {
-                            self.update_layout(&[], false, now);
-                        }
-                    }
+                if let Some(&screen) = self.active_screen()
+                    && screen.space.is_some()
+                    && self.layout.update_interactive_move(point, screen.frame, &self.config, now)
+                {
+                    self.update_layout(&[], false, now);
                 }
             }
             Event::MouseUp => {
-                if self.layout.has_interactive_state() {
-                    if let Some(&screen) = self.active_screen() {
-                        if let Some(space) = screen.space {
-                            self.layout.end_interactive_resize(
-                                space,
-                                screen.frame,
-                                &self.config,
-                                now,
-                            );
-                            self.layout.end_interactive_move(
-                                space,
-                                screen.frame,
-                                &self.config,
-                                now,
-                            );
-                        }
-                    }
+                if self.layout.has_interactive_state()
+                    && let Some(&screen) = self.active_screen()
+                    && let Some(space) = screen.space
+                {
+                    self.layout.end_interactive_move(space, screen.frame, &self.config, now);
                 }
                 self.in_drag = false;
-                self.resizing_window = None;
+                self.end_user_resize();
                 // Now re-check the layout.
             }
             Event::MouseMovedOverWindow(wsid, key_focus_pid) => {
@@ -1010,6 +1056,8 @@ impl Reactor {
             Event::SpaceStateChanged(spaces) => self.space_state = Some(spaces),
             Event::ConfigChanged(config) => {
                 self.layout.set_config(&config);
+                // Sent before the layout update below, so it uses the new config.
+                self.group_indicators_tx.send(group_bars::Event::ConfigChanged(config.clone()));
                 self.config = config;
             }
         }
@@ -1148,6 +1196,20 @@ impl Reactor {
         self.window_ids
             .extend(new.iter().flat_map(|(wid, info)| info.sys_id.map(|wsid| (wsid, *wid))));
         self.windows.extend(new.into_iter().map(|(wid, info)| (wid, info.into())));
+        let spaces: Vec<_> = self.screens.iter().flat_map(|screen| screen.space).collect();
+        self.update_app_windows_on_screen(pid, &spaces);
+        // If it's possible we just added the main window to the layout, make
+        // sure the layout knows it's focused.
+        if let Some(main_window) = self.main_window() {
+            if main_window.pid == pid {
+                self.focus_main_window(spaces, main_window, now);
+            }
+        }
+    }
+
+    /// Tell the layout which of the app's known windows are on screen in each
+    /// of `spaces`.
+    fn update_app_windows_on_screen(&mut self, pid: pid_t, spaces: &[SpaceId]) {
         let mut app_windows: BTreeMap<SpaceId, Vec<(WindowId, LayoutWindowInfo)>> = BTreeMap::new();
         for wid in self
             .visible_windows
@@ -1156,8 +1218,7 @@ impl Reactor {
             .filter(|wid| wid.pid == pid)
             .filter(|wid| self.window_is_tracked(*wid))
         {
-            let Some(window) = self.windows.get(&wid) else { continue };
-            let Some(space) = self.best_space_for_window(&window.frame_monotonic) else {
+            let Some(space) = self.layout_space_for_window(wid) else {
                 continue;
             };
             let Some(layout_info) = self.layout_window_info(wid) else {
@@ -1165,22 +1226,12 @@ impl Reactor {
             };
             app_windows.entry(space).or_default().push((wid, layout_info));
         }
-        let screens = self.screens.clone();
-        for screen in screens {
-            let Some(space) = screen.space else { continue };
+        for &space in spaces {
             self.send_layout_event(LayoutEvent::WindowsOnScreenUpdated(
                 space,
                 pid,
                 app_windows.remove(&space).unwrap_or_default(),
             ));
-        }
-        // If it's possible we just added the main window to the layout, make
-        // sure the layout knows it's focused.
-        if let Some(main_window) = self.main_window() {
-            if main_window.pid == pid {
-                let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-                self.focus_main_window(spaces, main_window, now);
-            }
         }
     }
 
@@ -1201,6 +1252,36 @@ impl Reactor {
 
     fn best_space_for_window(&self, frame: &CGRect) -> Option<SpaceId> {
         self.screens[self.best_screen_idx_for_window(frame)?].space
+    }
+
+    /// The currently visible space to a window belongs to, if any.
+    ///
+    /// This is `best_space_for_window`, but filtered through the window
+    /// server's space list for this window if we have it. These can get out
+    /// of sync during a space change, especially during expose when
+    /// SpaceManager filters out SpaceChanged events.
+    ///
+    /// Note that for windows without a WindowServerId this filter will not
+    /// be available, and we return whatever space is currently on that
+    /// window's screen. This function should therefore only be called for
+    /// windows we think are on a currently visible space, or that we know
+    /// have a WindowServerId.
+    fn layout_space_for_window(&self, wid: WindowId) -> Option<SpaceId> {
+        let window = self.windows.get(&wid)?;
+        let space = self.best_space_for_window(&window.frame_monotonic)?;
+        let spaces = window
+            .window_server_id
+            .and_then(|wsid| self.window_server_info.get(&wsid))
+            .map(|info| &info.spaces);
+        match spaces {
+            Some(spaces) if !spaces.is_empty() && !spaces.contains(&space) => None,
+            // The window server hasn't placed the window yet. It goes on the
+            // active space, but in expose the screen's space is the one expose
+            // was opened from, not the one being shown. Wait for the window
+            // to be discovered on a space after expose closes.
+            Some(spaces) if spaces.is_empty() && self.expose_active => None,
+            _ => Some(space),
+        }
     }
 
     /// Gathers the window properties the layout uses to classify a window.
@@ -1386,8 +1467,37 @@ impl Reactor {
         self.best_space_for_window(&self.windows.get(&self.main_window()?)?.frame_monotonic)
     }
 
+    /// Move windows in the active animation, if any, to their final frames.
+    fn finish_animation(&self) {
+        if let Some(tx) = &self.animation_tx
+            && tx.send(AnimationMessage::FinishActive).is_err()
+        {
+            error!("Animation manager exited unexpectedly");
+        }
+    }
+
+    /// Finishes a user resize of a tiled window, if one was in progress.
+    ///
+    /// This only drops the state that held layout writes off the window. The
+    /// viewport is left to the next layout update, which runs once the last
+    /// frame of the drag has reached the tree.
+    fn end_user_resize(&mut self) {
+        if self.resizing_window.take().is_none() {
+            return;
+        }
+        if let Some(&screen) = self.active_screen()
+            && let Some(space) = screen.space
+        {
+            self.layout.end_user_resize(space);
+        }
+    }
+
     #[instrument(skip(self), fields())]
     pub fn update_layout(&mut self, new_wids: &[WindowId], skip_anim: bool, now: Instant) {
+        if self.expose_active {
+            // Don't update window layout during expose.
+            return;
+        }
         let main_window = self.main_window();
         trace!(?main_window);
         let mut anim = Animation::new();
@@ -1483,6 +1593,7 @@ impl Reactor {
                 match err.0 {
                     AnimationMessage::Replace(animation) => animation.skip_to_end(),
                     AnimationMessage::SkipToEnd(animation) => animation.skip_to_end(),
+                    AnimationMessage::FinishActive => {}
                 }
             }
         } else {
@@ -1510,13 +1621,7 @@ pub mod tests {
     fn it_ignores_stale_resize_events() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
@@ -1542,13 +1647,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let (mut reactor, mut animation_rx) =
             Reactor::new_for_test_with_animation(LayoutManager::new_for_test(), true);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
@@ -1570,15 +1669,8 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let wid = WindowId::new(1, 1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(1), Some(wid), true));
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.handle_event(Event::StartupComplete);
@@ -1610,7 +1702,7 @@ pub mod tests {
 
         reactor.handle_event(Event::Command(Command::Layout(ToggleWindowFloating)));
         apps.simulate_until_quiet(&mut reactor);
-        assert_eq!(reactor.windows[&wid].frame_monotonic, screen);
+        assert_eq!(reactor.windows[&wid].frame_monotonic, SCREEN);
         reactor.handle_event(Event::Command(Command::Layout(ToggleWindowFloating)));
         let requests = apps.requests();
         assert!(requests.iter().any(|request| {
@@ -1626,15 +1718,8 @@ pub mod tests {
         let (mut reactor, mut animation_rx) =
             Reactor::new_for_test_with_animation(LayoutManager::new_for_test(), true);
         let space = SpaceId::new(1);
-        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let wid = WindowId::new(1, 1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(1), Some(wid), true));
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.handle_event(Event::StartupComplete);
@@ -1660,13 +1745,7 @@ pub mod tests {
     fn it_sends_writes_when_stale_read_state_looks_same_as_written_state() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
@@ -1699,13 +1778,7 @@ pub mod tests {
     fn sends_writes_same_as_last_written_state_if_changed_externally() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
@@ -1742,13 +1815,7 @@ pub mod tests {
     fn it_responds_to_resizes() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(3)));
         reactor.handle_event(Event::StartupComplete);
@@ -1791,32 +1858,21 @@ pub mod tests {
     fn it_manages_windows_on_enabled_spaces() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(1)));
         reactor.handle_event(Event::StartupComplete);
 
         let _events = apps.simulate_events();
-        assert_eq!(
-            full_screen,
-            apps.windows.get(&WindowId::new(1, 1)).expect("Window was not resized").frame,
-        );
+        apps.scene(SCREEN).assert("a1").fills_screen();
     }
 
     #[test]
     fn it_stops_writing_a_frame_the_app_keeps_undoing() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
+            frames: vec![SCREEN],
             spaces: vec![Some(SpaceId::new(1))],
             scale_factors: vec![1.0],
             converter: CoordinateConverter::default(),
@@ -1828,7 +1884,7 @@ pub mod tests {
 
         // The app moves the window off its tiled position after every write.
         let wid = WindowId::new(1, 1);
-        let moved_back = CGRect::new(CGPoint::new(100., 100.), full_screen.size);
+        let moved_back = CGRect::new(CGPoint::new(100., 100.), SCREEN.size);
         let mut writes = 0;
         let mut writes_in_last_round = 0;
         for _ in 0..MAX_FRAME_ATTEMPTS + 5 {
@@ -1860,14 +1916,7 @@ pub mod tests {
     #[test]
     fn windows_parked_off_screen_belong_to_no_screen() {
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         let off_screen = CGRect::new(CGPoint::new(0., -2000.), CGSize::new(1000., 500.));
         assert_eq!(None, reactor.best_screen_idx_for_window(&off_screen));
@@ -1883,22 +1932,16 @@ pub mod tests {
     fn it_selects_the_main_window_on_space_enable() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let ws_info = (1..=2)
             .map(|id| WindowServerInfo {
                 id: WindowServerId::new(id),
                 pid: 1,
                 layer: 0,
                 frame: CGRect::ZERO,
+                spaces: vec![],
             })
             .collect::<Vec<_>>();
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![None],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(None));
         reactor.handle_event(Event::WindowsOnScreenUpdated {
             pid: None,
             on_screen: WindowsOnScreen::new(ws_info.clone()),
@@ -1917,6 +1960,7 @@ pub mod tests {
         reactor.handle_event(Event::SpaceChanged(
             vec![Some(SpaceId::new(1))],
             WindowsOnScreen::new(ws_info),
+            ExposeActive(false),
         ));
         reactor.handle_events(apps.simulate_events());
         assert_eq!(
@@ -1932,24 +1976,19 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
 
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(
+                    CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.)),
+                    space,
+                )
+                .event(),
+        );
         assert!(raise_manager_rx.try_recv().is_ok());
     }
 
@@ -1960,13 +1999,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -1978,14 +2011,17 @@ pub mod tests {
             pid: 2,
             layer: 0,
             frame: CGRect::new(CGPoint::new(0., 0.), CGSize::new(100., 100.)),
+            spaces: vec![],
         }];
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: WindowsOnScreen::new(on_screen),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(
+                    CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.)),
+                    space,
+                )
+                .on_screen(on_screen)
+                .event(),
+        );
         assert!(raise_manager_rx.try_recv().is_ok());
     }
 
@@ -1996,13 +2032,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2019,15 +2049,18 @@ pub mod tests {
                 pid: wid.pid,
                 layer: 0,
                 frame: reactor.windows[wid].frame_monotonic,
+                spaces: vec![],
             })
             .collect();
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: WindowsOnScreen::new(on_screen),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(
+                    CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.)),
+                    space,
+                )
+                .on_screen(on_screen)
+                .event(),
+        );
         assert!(raise_manager_rx.try_recv().is_err());
     }
 
@@ -2038,13 +2071,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2056,20 +2083,24 @@ pub mod tests {
             pid: 2,
             layer: 0,
             frame: CGRect::new(CGPoint::new(0., 0.), CGSize::new(100., 100.)),
+            spaces: vec![],
         }];
         on_screen.extend(reactor.windows.iter().map(|(wid, window)| WindowServerInfo {
             id: window.window_server_id.unwrap(),
             pid: wid.pid,
             layer: 0,
             frame: window.frame_monotonic,
+            spaces: vec![],
         }));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: WindowsOnScreen::new(on_screen),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(
+                    CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 900.)),
+                    space,
+                )
+                .on_screen(on_screen)
+                .event(),
+        );
         assert!(raise_manager_rx.try_recv().is_ok());
     }
 
@@ -2080,13 +2111,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2102,11 +2127,13 @@ pub mod tests {
                 pid: wid.pid,
                 layer: 0,
                 frame: reactor.windows[wid].frame_monotonic,
+                spaces: vec![],
             })
             .collect();
         reactor.handle_event(Event::SpaceChanged(
             vec![Some(space)],
             WindowsOnScreen::new(on_screen),
+            ExposeActive(false),
         ));
 
         assert!(raise_manager_rx.try_recv().is_err());
@@ -2119,13 +2146,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2142,11 +2163,13 @@ pub mod tests {
                 pid: wid.pid,
                 layer: 0,
                 frame: reactor.windows[wid].frame_monotonic,
+                spaces: vec![],
             })
             .collect();
         reactor.handle_event(Event::SpaceChanged(
             vec![Some(space)],
             WindowsOnScreen::new(on_screen),
+            ExposeActive(false),
         ));
 
         assert!(raise_manager_rx.try_recv().is_err());
@@ -2159,13 +2182,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2179,16 +2196,19 @@ pub mod tests {
             pid: 9,
             layer: 0,
             frame: CGRect::new(CGPoint::new(10., 10.), CGSize::new(100., 100.)),
+            spaces: vec![],
         }];
         on_screen.extend(desired.iter().map(|wid| WindowServerInfo {
             id: reactor.windows[wid].window_server_id.unwrap(),
             pid: wid.pid,
             layer: 0,
             frame: reactor.windows[wid].frame_monotonic,
+            spaces: vec![],
         }));
         reactor.handle_event(Event::SpaceChanged(
             vec![Some(space)],
             WindowsOnScreen::new(on_screen),
+            ExposeActive(false),
         ));
 
         let msg = raise_manager_rx.try_recv().expect("Should have sent an event").1;
@@ -2252,6 +2272,7 @@ pub mod tests {
                 pid: 1,
                 layer: 0,
                 frame: reactor.windows[&w1].frame_monotonic,
+                spaces: vec![],
             },
         );
         reactor.window_server_info.insert(
@@ -2261,6 +2282,7 @@ pub mod tests {
                 pid: 1,
                 layer: 0,
                 frame: reactor.windows[&w2].frame_monotonic,
+                spaces: vec![],
             },
         );
 
@@ -2303,13 +2325,7 @@ pub mod tests {
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
         let _events = apps.simulate_events();
         while raise_manager_rx.try_recv().is_ok() {}
@@ -2324,12 +2340,14 @@ pub mod tests {
                 pid: 9,
                 layer: 3,
                 frame: CGRect::new(CGPoint::new(10., 10.), CGSize::new(100., 100.)),
+                spaces: vec![],
             },
             WindowServerInfo {
                 id: WindowServerId::new(91),
                 pid: 9,
                 layer: 0,
                 frame: CGRect::new(CGPoint::new(2000., 10.), CGSize::new(100., 100.)),
+                spaces: vec![],
             },
         ];
         on_screen.extend(desired.iter().map(|wid| WindowServerInfo {
@@ -2337,10 +2355,12 @@ pub mod tests {
             pid: wid.pid,
             layer: 0,
             frame: reactor.windows[wid].frame_monotonic,
+            spaces: vec![],
         }));
         reactor.handle_event(Event::SpaceChanged(
             vec![Some(space)],
             WindowsOnScreen::new(on_screen),
+            ExposeActive(false),
         ));
 
         assert!(raise_manager_rx.try_recv().is_err());
@@ -2350,14 +2370,7 @@ pub mod tests {
     fn it_ignores_windows_on_disabled_spaces() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![None],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(None));
 
         reactor.handle_events(apps.make_app(1, make_windows(1)));
 
@@ -2371,6 +2384,7 @@ pub mod tests {
             WindowId::new(1, 2),
             make_window(2),
             MouseState::Up,
+            None,
         ));
         reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, 2)));
     }
@@ -2381,27 +2395,20 @@ pub mod tests {
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let screen2 = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen1, screen2],
-            spaces: vec![Some(SpaceId::new(1)), Some(SpaceId::new(2))],
-            scale_factors: vec![2.0, 2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(screen1, SpaceId::new(1))
+                .screen(screen2, SpaceId::new(2))
+                .event(),
+        );
 
         let mut windows = make_windows(2);
         windows[1].frame.origin = CGPoint::new(1100., 100.);
         reactor.handle_events(apps.make_app(1, windows));
 
         let _events = apps.simulate_events();
-        assert_eq!(
-            screen1,
-            apps.windows.get(&WindowId::new(1, 1)).expect("Window was not resized").frame,
-        );
-        assert_eq!(
-            screen2,
-            apps.windows.get(&WindowId::new(1, 2)).expect("Window was not resized").frame,
-        );
+        apps.scene(screen1).assert("a1").fills_screen();
+        apps.scene(screen2).assert("a2").fills_screen();
     }
 
     #[test]
@@ -2412,13 +2419,8 @@ pub mod tests {
         let screen2 = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.));
         let space1 = SpaceId::new(1);
         let space2 = SpaceId::new(2);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen1, screen2],
-            spaces: vec![Some(space1), Some(space2)],
-            scale_factors: vec![2.0, 2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor
+            .handle_event(Screens::new().screen(screen1, space1).screen(screen2, space2).event());
 
         // Both windows start on screen1 / space1.
         reactor.handle_events(apps.make_app(1, make_windows(2)));
@@ -2486,6 +2488,406 @@ pub mod tests {
         assert_eq!(screen2, apps.windows[&dragged].frame);
     }
 
+    /// Chrome destroys the window it tore a tab off into when the tab is
+    /// dropped on another window, which happens while the button is still
+    /// down. That must not re-tile the windows mid-drag.
+    #[test]
+    fn it_keeps_suppressing_updates_when_a_dragged_window_is_destroyed() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space = SpaceId::new(1);
+        reactor.handle_event(one_screen(space));
+        reactor.handle_events(apps.make_app(1, make_windows(3)));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+
+        // A drag of window 1 is in progress: the app reports a pure move with
+        // the button down.
+        let dragged = WindowId::new(1, 1);
+        let frame = apps.windows[&dragged].frame;
+        let moved = CGRect::new(CGPoint::new(frame.origin.x + 200., frame.origin.y), frame.size);
+        apps.windows.get_mut(&dragged).unwrap().frame = moved;
+        reactor.handle_event(Event::WindowFrameChanged(
+            dragged,
+            moved,
+            apps.windows[&dragged].last_seen_txid,
+            Requested(false),
+            Some(MouseState::Down),
+        ));
+        let wids = written_wids(apps.requests());
+        assert!(wids.is_empty(), "drag should be suppressed: {wids:?}");
+
+        // Another window goes away while the button is still down.
+        reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, 3)));
+        let wids = written_wids(apps.requests());
+        assert!(wids.is_empty(), "should still be suppressed mid-drag: {wids:?}");
+
+        // Releasing the mouse applies the layout.
+        reactor.handle_event(Event::MouseUp);
+        let wids = written_wids(apps.requests());
+        assert!(!wids.is_empty(), "release should re-tile the windows");
+    }
+
+    fn ws_info(pid: pid_t, wsid: u32, frame: CGRect, spaces: Vec<SpaceId>) -> WindowServerInfo {
+        WindowServerInfo {
+            id: WindowServerId::new(wsid),
+            pid,
+            layer: 0,
+            frame,
+            spaces,
+        }
+    }
+
+    /// The windows in every raise request sent so far.
+    fn raised_wids(rx: &mut mpsc::UnboundedReceiver<(Span, raise::Event)>) -> Vec<WindowId> {
+        let mut wids = Vec::new();
+        while let Ok((_, event)) = rx.try_recv() {
+            if let raise::Event::RaiseRequest(RaiseRequest {
+                raise_windows, focus_window, ..
+            }) = event
+            {
+                wids.extend(raise_windows.into_iter().flatten());
+                wids.extend(focus_window.map(|(wid, _)| wid));
+            }
+        }
+        wids
+    }
+
+    fn layout_windows(reactor: &Reactor, space: SpaceId, screen: CGRect) -> Vec<WindowId> {
+        reactor
+            .layout
+            .calculate_layout(space, screen, &reactor.config, Instant::now())
+            .into_iter()
+            .map(|(wid, _)| wid)
+            .collect()
+    }
+
+    #[test]
+    fn it_lays_out_new_window_only_in_its_window_server_space() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(one_screen(space1));
+        reactor.handle_events(apps.make_app(1, make_windows(1)));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+
+        // The window server has the new window in space2, but space1 is shown.
+        let wid1 = WindowId::new(1, 1);
+        let wid2 = WindowId::new(1, 2);
+        apps.windows.insert(
+            wid2,
+            testing::WindowState {
+                frame: make_window(2).frame,
+                ..Default::default()
+            },
+        );
+        reactor.handle_event(Event::WindowCreated(wid2, make_window(2), MouseState::Up, None));
+        reactor.handle_event(Event::WindowsOnScreenUpdated {
+            pid: Some(1),
+            on_screen: WindowsOnScreen::new(vec![
+                ws_info(1, 1, apps.windows[&wid1].frame, vec![space1]),
+                ws_info(1, 2, make_window(2).frame, vec![space2]),
+            ]),
+        });
+        reactor.handle_event(Event::WindowBecameVisible(wid2));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space1, SCREEN), vec![wid1]);
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space2)],
+            WindowsOnScreen::new(vec![ws_info(1, 2, make_window(2).frame, vec![space2])]),
+            ExposeActive(false),
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space2, SCREEN), vec![wid2]);
+        assert_eq!(SCREEN, apps.windows[&wid2].frame);
+    }
+
+    #[test]
+    fn it_uses_window_server_info_from_window_creation() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(one_screen(space1));
+        reactor.handle_events(apps.make_app(1, make_windows(1)));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+
+        // The new window isn't on screen yet, so only the info sent with its
+        // creation says it's in space2.
+        let wid1 = WindowId::new(1, 1);
+        let wid2 = WindowId::new(1, 2);
+        reactor.handle_event(Event::WindowCreated(
+            wid2,
+            make_window(2),
+            MouseState::Up,
+            Some(ws_info(1, 2, make_window(2).frame, vec![space2])),
+        ));
+        reactor.handle_event(Event::WindowBecameVisible(wid2));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space1, SCREEN), vec![wid1]);
+    }
+
+    #[test]
+    fn it_waits_for_the_space_of_a_window_created_during_expose() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(one_screen(space1));
+        reactor.handle_events(apps.make_app(1, make_windows(1)));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+        let wid1 = WindowId::new(1, 1);
+        let wid2 = WindowId::new(1, 2);
+        assert_eq!(SCREEN, apps.windows[&wid1].frame);
+
+        // Expose shows space2, where the window server has yet to place the
+        // new window.
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space2)],
+            WindowsOnScreen::default(),
+            ExposeActive(true),
+        ));
+        apps.windows.insert(
+            wid2,
+            testing::WindowState {
+                frame: make_window(2).frame,
+                ..Default::default()
+            },
+        );
+        reactor.handle_event(Event::WindowCreated(
+            wid2,
+            make_window(2),
+            MouseState::Up,
+            Some(ws_info(1, 2, CGRect::ZERO, vec![])),
+        ));
+        reactor.handle_event(Event::WindowBecameVisible(wid2));
+
+        // Expose closes onto space1. The window is on space2.
+        let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
+        reactor.raise_manager_tx = raise_manager_tx;
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space1)],
+            WindowsOnScreen::new(vec![ws_info(1, 1, SCREEN, vec![space1])]),
+            ExposeActive(false),
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space1, SCREEN), vec![wid1]);
+        assert_eq!(SCREEN, apps.windows[&wid1].frame);
+        assert_eq!(make_window(2).frame, apps.windows[&wid2].frame);
+        assert!(!raised_wids(&mut raise_manager_rx).contains(&wid2));
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space2)],
+            WindowsOnScreen::new(vec![ws_info(1, 2, make_window(2).frame, vec![space2])]),
+            ExposeActive(false),
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space2, SCREEN), vec![wid2]);
+        assert_eq!(SCREEN, apps.windows[&wid2].frame);
+    }
+
+    #[test]
+    fn it_lays_out_discovered_window_only_in_its_window_server_space() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(one_screen(space1));
+
+        // The window server has window 2 in space2, but space1 is shown.
+        let wid1 = WindowId::new(1, 1);
+        let wid2 = WindowId::new(1, 2);
+        let windows = make_windows(2);
+        reactor.handle_event(Event::WindowsOnScreenUpdated {
+            pid: Some(1),
+            on_screen: WindowsOnScreen::new(vec![
+                ws_info(1, 1, windows[0].frame, vec![space1]),
+                ws_info(1, 2, windows[1].frame, vec![space2]),
+            ]),
+        });
+        reactor.handle_events(apps.make_app_without_ws_info(1, windows, Some(wid1), false));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space1, SCREEN), vec![wid1]);
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space2)],
+            WindowsOnScreen::new(vec![ws_info(1, 2, apps.windows[&wid2].frame, vec![space2])]),
+            ExposeActive(false),
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(layout_windows(&reactor, space2, SCREEN), vec![wid2]);
+        assert_eq!(SCREEN, apps.windows[&wid2].frame);
+    }
+
+    #[test]
+    fn it_deserializes_space_changed_without_expose_flag() {
+        let event: Event =
+            ron::de::from_str("SpaceChanged([Some((1))],(visible:[],info:[]))").unwrap();
+        assert!(matches!(event, Event::SpaceChanged(_, _, ExposeActive(false))));
+    }
+
+    #[test]
+    fn it_holds_off_layout_during_expose() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let wid = WindowId::new(1, 1);
+        reactor.handle_event(one_screen(SpaceId::new(1)));
+        reactor.handle_events(apps.make_app(1, make_windows(2)));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_ne!(SCREEN, apps.windows[&wid].frame);
+
+        let space = SpaceId::new(1);
+        let on_screen = |reactor: &Reactor| {
+            WindowsOnScreen::new(
+                reactor
+                    .windows
+                    .iter()
+                    .filter_map(|(wid, window)| {
+                        Some(WindowServerInfo {
+                            id: window.window_server_id?,
+                            pid: wid.pid,
+                            layer: 0,
+                            frame: window.frame_monotonic,
+                            spaces: vec![space],
+                        })
+                    })
+                    .collect(),
+            )
+        };
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            WindowsOnScreen::default(),
+            ExposeActive(true),
+        ));
+        reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, 2)));
+        assert!(
+            apps.requests().is_empty(),
+            "reactor shouldn't move windows during expose"
+        );
+
+        // A space change during expose doesn't resume layout.
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            on_screen(&reactor),
+            ExposeActive(true),
+        ));
+        assert!(
+            apps.requests().is_empty(),
+            "reactor shouldn't move windows during expose"
+        );
+
+        // Layout resumes with the space change that follows expose exit.
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            on_screen(&reactor),
+            ExposeActive(false),
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(SCREEN, apps.windows[&wid].frame);
+    }
+
+    #[test]
+    fn it_finishes_animation_when_expose_opens() {
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let (animation_tx, mut animation_rx) = mpsc::unbounded_channel();
+        reactor.animation_tx = Some(animation_tx);
+        let space = SpaceId::new(1);
+        reactor.handle_event(one_screen(space));
+        while animation_rx.try_recv().is_ok() {}
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            WindowsOnScreen::default(),
+            ExposeActive(true),
+        ));
+        assert!(matches!(
+            animation_rx.try_recv(),
+            Ok(AnimationMessage::FinishActive)
+        ));
+
+        // Only the space change that opens expose finishes the animation.
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            WindowsOnScreen::default(),
+            ExposeActive(true),
+        ));
+        assert!(animation_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn it_does_not_raise_windows_on_space_change_during_expose() {
+        let mut apps = Apps::new();
+        let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        reactor.raise_manager_tx = raise_manager_tx;
+        let space = SpaceId::new(1);
+        reactor.handle_event(one_screen(space));
+        reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), None, false));
+        let _events = apps.simulate_events();
+        while raise_manager_rx.try_recv().is_ok() {}
+
+        reactor.handle_event(Event::SpaceChanged(
+            vec![Some(space)],
+            WindowsOnScreen::default(),
+            ExposeActive(true),
+        ));
+
+        assert!(raise_manager_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn it_keeps_window_dragged_between_spaces_on_discovery() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
+        let screen2 = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.));
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor
+            .handle_event(Screens::new().screen(screen1, space1).screen(screen2, space2).event());
+        let dragged = WindowId::new(1, 1);
+        let windows = make_windows(2);
+        reactor.handle_event(Event::WindowsOnScreenUpdated {
+            pid: Some(1),
+            on_screen: WindowsOnScreen::new(vec![
+                ws_info(1, 1, windows[0].frame, vec![space1]),
+                ws_info(1, 2, windows[1].frame, vec![space1]),
+            ]),
+        });
+        reactor.handle_events(apps.make_app_without_ws_info(1, windows, Some(dragged), false));
+        reactor.handle_event(Event::StartupComplete);
+        apps.simulate_until_quiet(&mut reactor);
+        assert!(layout_windows(&reactor, space1, screen1).contains(&dragged));
+
+        // Drag window 1 onto screen2. The window server info cached for it
+        // still says space1.
+        let frame = apps.windows[&dragged].frame;
+        let new_frame = CGRect::new(CGPoint::new(1100., frame.origin.y), frame.size);
+        reactor.handle_event(Event::WindowFrameChanged(
+            dragged,
+            new_frame,
+            apps.windows[&dragged].last_seen_txid,
+            Requested(false),
+            Some(MouseState::Down),
+        ));
+        assert_eq!(layout_windows(&reactor, space2, screen2), vec![dragged]);
+
+        reactor.handle_event(Event::WindowsDiscovered {
+            pid: 1,
+            new: vec![],
+            known_visible: vec![dragged, WindowId::new(1, 2)],
+        });
+        assert_eq!(layout_windows(&reactor, space2, screen2), vec![dragged]);
+    }
+
     #[test]
     fn it_keeps_windows_in_space_on_intra_space_drag() {
         let mut apps = Apps::new();
@@ -2494,13 +2896,8 @@ pub mod tests {
         let screen2 = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.));
         let space1 = SpaceId::new(1);
         let space2 = SpaceId::new(2);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen1, screen2],
-            spaces: vec![Some(space1), Some(space2)],
-            scale_factors: vec![2.0, 2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor
+            .handle_event(Screens::new().screen(screen1, space1).screen(screen2, space2).event());
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
@@ -2549,14 +2946,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
         apps.simulate_until_quiet(&mut reactor);
@@ -2621,13 +3011,7 @@ pub mod tests {
     fn it_saves_once_a_resize_ends() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
         reactor.handle_event(Event::SpaceStateChanged(SpaceState {
@@ -2669,13 +3053,7 @@ pub mod tests {
     fn it_rate_limits_saving() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
@@ -2722,14 +3100,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_events(apps.make_app(1, make_windows(2)));
         reactor.handle_event(Event::StartupComplete);
         apps.simulate_until_quiet(&mut reactor);
@@ -2788,14 +3159,7 @@ pub mod tests {
     fn it_ignores_windows_on_nonzero_layers() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
         reactor.handle_event(Event::WindowsOnScreenUpdated {
             pid: None,
             on_screen: WindowsOnScreen::new(vec![WindowServerInfo {
@@ -2803,6 +3167,7 @@ pub mod tests {
                 pid: 1,
                 layer: 10,
                 frame: CGRect::ZERO,
+                spaces: vec![],
             }]),
         });
 
@@ -2818,6 +3183,7 @@ pub mod tests {
             WindowId::new(1, 2),
             make_window(2),
             MouseState::Up,
+            None,
         ));
         reactor.handle_event(Event::WindowDestroyed(WindowId::new(1, 2)));
     }
@@ -2831,13 +3197,12 @@ pub mod tests {
 
         let screen1 = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let screen2 = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen1, screen2],
-            spaces: vec![Some(SpaceId::new(1)), Some(SpaceId::new(2))],
-            scale_factors: vec![2.0, 2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(screen1, SpaceId::new(1))
+                .screen(screen2, SpaceId::new(2))
+                .event(),
+        );
 
         reactor.handle_events(apps.make_app(1, make_windows(2)));
 
@@ -2913,14 +3278,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
 
         reactor.handle_events(apps.make_app_with_opts(
             1,
@@ -2932,9 +3290,7 @@ pub mod tests {
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         apps.simulate_until_quiet(&mut reactor);
         let default =
-            reactor
-                .layout
-                .calculate_layout(space, full_screen, &reactor.config, Instant::now());
+            reactor.layout.calculate_layout(space, SCREEN, &reactor.config, Instant::now());
 
         assert!(reactor.layout.selected_window(space).is_some());
         reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveNode(
@@ -2942,25 +3298,11 @@ pub mod tests {
         ))));
         apps.simulate_until_quiet(&mut reactor);
         let modified =
-            reactor
-                .layout
-                .calculate_layout(space, full_screen, &reactor.config, Instant::now());
+            reactor.layout.calculate_layout(space, SCREEN, &reactor.config, Instant::now());
         assert_ne!(default, modified);
 
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::ZERO],
-            spaces: vec![None],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(Screens::new().screen(CGRect::ZERO, None).event());
+        reactor.handle_event(one_screen(space));
         reactor.handle_event(Event::WindowsOnScreenUpdated {
             pid: None,
             on_screen: WindowsOnScreen::new(
@@ -2970,6 +3312,7 @@ pub mod tests {
                         id: WindowServerId::new(n),
                         layer: 0,
                         frame: CGRect::ZERO,
+                        spaces: vec![],
                     })
                     .collect(),
             ),
@@ -2998,9 +3341,7 @@ pub mod tests {
         apps.simulate_until_quiet(&mut reactor);
 
         assert_eq!(
-            reactor
-                .layout
-                .calculate_layout(space, full_screen, &reactor.config, Instant::now()),
+            reactor.layout.calculate_layout(space, SCREEN, &reactor.config, Instant::now()),
             modified
         );
     }
@@ -3009,36 +3350,25 @@ pub mod tests {
     fn it_fixes_window_sizes_after_screen_config_changes() {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(SpaceId::new(1))],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(SpaceId::new(1)));
 
         reactor.handle_events(apps.make_app(1, make_windows(1)));
         reactor.handle_event(Event::StartupComplete);
 
         let _events = apps.simulate_events();
-        assert_eq!(
-            full_screen,
-            apps.windows.get(&WindowId::new(1, 1)).expect("Window was not resized").frame,
-        );
+        apps.scene(SCREEN).assert("a1").fills_screen();
 
         // Simulate the system resizing a window after it recognizes an old
         // configurations. Resize events are not sent in this case.
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![
-                full_screen,
-                CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.)),
-            ],
-            spaces: vec![Some(SpaceId::new(1)), None],
-            scale_factors: vec![2.0, 2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(
+            Screens::new()
+                .screen(SCREEN, SpaceId::new(1))
+                .screen(
+                    CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 1000.)),
+                    None,
+                )
+                .event(),
+        );
         reactor.handle_event(Event::WindowsOnScreenUpdated {
             pid: None,
             on_screen: WindowsOnScreen::new(vec![WindowServerInfo {
@@ -3046,14 +3376,12 @@ pub mod tests {
                 pid: 1,
                 layer: 0,
                 frame: CGRect::new(CGPoint::new(500., 0.), CGSize::new(500., 500.)),
+                spaces: vec![],
             }]),
         });
 
         let _events = apps.simulate_events();
-        assert_eq!(
-            full_screen,
-            apps.windows.get(&WindowId::new(1, 1)).expect("Window was not resized").frame,
-        );
+        apps.scene(SCREEN).assert("a1").fills_screen();
     }
 
     #[test]
@@ -3067,13 +3395,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        reactor.handle_event(ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         assert_eq!(None, reactor.main_window());
 
         reactor.handle_event(ApplicationGloballyActivated(1));
@@ -3100,13 +3422,7 @@ pub mod tests {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        reactor.handle_event(ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_event(ApplicationGloballyActivated(1));
         reactor.handle_events(apps.make_app_with_opts(
             1,
@@ -3139,15 +3455,8 @@ pub mod tests {
 
         let mut apps = Apps::new();
         let space = SpaceId::new(1);
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor.handle_event(ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         reactor.handle_event(ApplicationGloballyActivated(1));
         reactor.handle_events(apps.make_app_with_opts(
             1,
@@ -3193,17 +3502,10 @@ pub mod tests {
 
         let mut apps = Apps::new();
         let space = SpaceId::new(1);
-        let full_screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
 
         // First reactor: simulate the state before shutdown with three apps running
         let mut reactor1 = Reactor::new_for_test(LayoutManager::new_for_test());
-        reactor1.handle_event(ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor1.handle_event(one_screen(space));
         reactor1.handle_events(apps.make_app(1, make_windows(2)));
         reactor1.handle_events(apps.make_app(2, make_windows(2)));
         reactor1.handle_events(apps.make_app(3, make_windows(1)));
@@ -3213,7 +3515,7 @@ pub mod tests {
         let layout_before =
             reactor1
                 .layout
-                .calculate_layout(space, full_screen, &reactor1.config, Instant::now());
+                .calculate_layout(space, SCREEN, &reactor1.config, Instant::now());
         assert_eq!(layout_before.len(), 5, "Expected 5 windows before shutdown");
 
         // Serialize the layout to simulate saving state before shutdown
@@ -3224,13 +3526,7 @@ pub mod tests {
         let restored_layout: LayoutManager = ron::de::from_str(&serialized_layout).unwrap();
         let mut apps2 = Apps::new();
         let mut reactor2 = Reactor::new_for_test(restored_layout);
-        reactor2.handle_event(ScreenParametersChanged {
-            frames: vec![full_screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor2.handle_event(one_screen(space));
         // Only apps 1 and 3 launch during restore (app 2 was terminated between save and restore)
         reactor2.handle_events(apps2.make_app(1, make_windows(2)));
         reactor2.handle_events(apps2.make_app(3, make_windows(1)));
@@ -3240,7 +3536,7 @@ pub mod tests {
         let layout_before_cleanup =
             reactor2
                 .layout
-                .calculate_layout(space, full_screen, &reactor2.config, Instant::now());
+                .calculate_layout(space, SCREEN, &reactor2.config, Instant::now());
         assert_eq!(layout_before_cleanup.len(), 5);
 
         // Send StartupComplete to trigger cleanup of terminated app windows
@@ -3250,7 +3546,7 @@ pub mod tests {
         // but windows from running apps 1 and 3 remain
         let windows_after = reactor2
             .layout
-            .calculate_layout(space, full_screen, &reactor2.config, Instant::now())
+            .calculate_layout(space, SCREEN, &reactor2.config, Instant::now())
             .into_iter()
             .map(|(wid, _)| wid)
             .sorted()
@@ -3266,18 +3562,82 @@ pub mod tests {
         );
     }
 
+    /// Widening a column can push its far edge off the screen. Frames that
+    /// arrive mid-drag leave the viewport alone, so the frame that ends the
+    /// drag is the one that has to scroll the column back into view.
+    #[test]
+    fn it_scrolls_the_viewport_when_a_resize_ends() {
+        let mut config = Config::default();
+        config.settings.default_disable = false;
+        config.settings.animate = false;
+        config.settings.experimental.scroll.enable = true;
+        config.settings.default_layout_kind = crate::model::LayoutKind::Scroll;
+        let config = Arc::new(config);
+
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        reactor.handle_event(Event::ConfigChanged(config));
+        let space = SpaceId::new(1);
+        reactor.handle_event(one_screen(space));
+
+        // Select a column that starts on screen and has a neighbor to its
+        // right, so growing its right edge pushes its far edge out of view.
+        let resized = WindowId::new(1, 3);
+        let mut apps = Apps::new();
+        reactor.handle_events(apps.make_app(1, make_windows(3)));
+        reactor.handle_event(Event::StartupComplete);
+        _ = reactor
+            .layout
+            .handle_event(LayoutEvent::WindowFocused(vec![space], resized, false));
+        apps.simulate_until_quiet(&mut reactor);
+
+        let offset_before = reactor
+            .layout
+            .viewport_offset_for_test(space)
+            .expect("scroll layout has a viewport");
+
+        // Columns are laid out in insertion order, which puts this one in the
+        // middle of the three. Pinned down because the resize below needs a
+        // right neighbor to take space from.
+        let old_frame = apps.windows[&resized].frame;
+        assert_eq!(
+            CGRect::new(CGPoint::new(500., 0.), CGSize::new(500., 1000.)),
+            old_frame
+        );
+
+        // Report the end of a drag that widened the selected window. Only the
+        // final frame is reported, which is also what happens when the first
+        // notification of a drag lands after the button is released.
+        let new_frame = CGRect::new(
+            old_frame.origin,
+            CGSize::new(old_frame.size.width + 300., old_frame.size.height),
+        );
+        apps.windows.get_mut(&resized).unwrap().frame = new_frame;
+        reactor.handle_event(Event::WindowFrameChanged(
+            resized,
+            new_frame,
+            apps.windows[&resized].last_seen_txid,
+            Requested(false),
+            Some(MouseState::Up),
+        ));
+
+        let offset_after = reactor
+            .layout
+            .viewport_offset_for_test(space)
+            .expect("scroll layout has a viewport");
+        assert_eq!(0., offset_before, "the column starts on SCREEN");
+        // The column now runs from 500 to 1300 on a screen 1000 wide, so the
+        // viewport has to scroll 300 to bring its far edge back into view.
+        assert_eq!(
+            300., offset_after,
+            "the end of the drag should scroll the widened column back on SCREEN"
+        );
+    }
+
     #[test]
     fn no_scroll_animation_when_idle() {
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![screen],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
 
         let mut apps = Apps::new();
         reactor.handle_events(apps.make_app(1, make_windows(2)));
