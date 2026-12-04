@@ -35,12 +35,13 @@ use std::time::Duration;
 use accessibility::AXError;
 use accessibility_sys::{
     kAXApplicationActivatedNotification, kAXApplicationDeactivatedNotification,
-    kAXFrontmostAttribute, kAXMainWindowAttribute, kAXMainWindowChangedNotification,
-    kAXMinimizedAttribute, kAXPositionAttribute, kAXRaiseAction, kAXRoleAttribute,
-    kAXSizeAttribute, kAXStandardWindowSubrole, kAXSubroleAttribute, kAXTitleAttribute,
-    kAXUIElementDestroyedNotification, kAXWindowCreatedNotification,
-    kAXWindowDeminiaturizedNotification, kAXWindowMiniaturizedNotification,
-    kAXWindowMovedNotification, kAXWindowResizedNotification, kAXWindowRole, kAXWindowsAttribute,
+    kAXCloseButtonAttribute, kAXFrontmostAttribute, kAXMainWindowAttribute,
+    kAXMainWindowChangedNotification, kAXMinimizedAttribute, kAXPositionAttribute, kAXPressAction,
+    kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole,
+    kAXSubroleAttribute, kAXTitleAttribute, kAXUIElementDestroyedNotification,
+    kAXWindowCreatedNotification, kAXWindowDeminiaturizedNotification,
+    kAXWindowMiniaturizedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
+    kAXWindowRole, kAXWindowsAttribute,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
@@ -665,7 +666,7 @@ impl App {
     /// value.
     #[allow(non_upper_case_globals)]
     fn ax(&mut self, request: Request, out: &mut Outbox) -> Result<Option<Value>, AXError> {
-        use ElementId::{Application, Window};
+        use ElementId::{Application, CloseButton, Window};
         let value = match request {
             Request::Attribute(Application, name) => match &*name {
                 kAXRoleAttribute => Value::String("AXApplication".into()),
@@ -692,9 +693,11 @@ impl App {
                     kAXPositionAttribute => Value::Point(window.frame.origin),
                     kAXSizeAttribute => Value::Size(window.frame.size),
                     FRAME_ATTRIBUTE => Value::Rect(window.frame),
+                    kAXCloseButtonAttribute => Value::Element(CloseButton(id)),
                     _ => return Err(AXError::AttributeUnsupported),
                 }
             }
+            Request::Attribute(CloseButton(_), _) => return Err(AXError::AttributeUnsupported),
             Request::SetAttribute(Application, name, Value::Bool(enabled))
                 if name == ENHANCED_USER_INTERFACE_ATTRIBUTE =>
             {
@@ -737,9 +740,16 @@ impl App {
                 out.send(Process::WindowServer, Message::OrderFront(wsid, self.active));
                 return Ok(None);
             }
+            Request::PerformAction(CloseButton(id), name) if name == kAXPressAction => {
+                let wsid = self.window_mut(id)?.id;
+                self.close_window(wsid, out);
+                return Ok(None);
+            }
             Request::PerformAction(..) => return Err(AXError::ActionUnsupported),
             Request::WindowId(Window(id)) => Value::Number(self.window_mut(id)?.id.0),
-            Request::WindowId(Application) => return Err(AXError::IllegalArgument),
+            Request::WindowId(Application | CloseButton(_)) => {
+                return Err(AXError::IllegalArgument);
+            }
             Request::AddNotification(observer, on, name) => {
                 if let Window(id) = on {
                     self.window_mut(id)?;
