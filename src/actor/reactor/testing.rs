@@ -367,6 +367,11 @@ impl Apps {
                 Request::FrameWritesDone(wid, txid) => {
                     events.push(Event::WindowSettled(wid, txid));
                 }
+                Request::CloseWindow(wid) => {
+                    if self.windows.remove(&wid).is_some() {
+                        events.push(Event::WindowDestroyed(wid));
+                    }
+                }
                 Request::Raise(..) => todo!(),
                 Request::WindowDestroyed(..) => todo!(),
             }

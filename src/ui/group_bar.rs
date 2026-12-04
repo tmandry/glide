@@ -14,16 +14,17 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{DeclaredClass, MainThreadOnly, msg_send};
+use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
-use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFType, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSString};
 use objc2_quartz_core::{
-    CALayer, CATextLayer, kCAAlignmentCenter, kCAGravityResizeAspect, kCATruncationEnd,
+    CALayer, CATextLayer, CATransaction, kCAAlignmentCenter, kCAGravityResizeAspect,
+    kCATruncationEnd,
 };
 use redact::Secret;
 
@@ -75,6 +76,39 @@ impl PartialEq for TabLabel {
 
 pub type SegmentClickCallback = Rc<dyn Fn(usize)>;
 
+const LABEL_PADDING: f64 = 8.0;
+const LABEL_SPACING: f64 = 5.0;
+
+/// Sizes of the label elements for a bar of the given bounds.
+struct LabelMetrics {
+    font_size: f64,
+    /// Side of the square icon and close button.
+    side: f64,
+    line_height: f64,
+}
+
+impl LabelMetrics {
+    fn new(bounds: CGRect) -> Self {
+        let font_size = (bounds.size.height * 0.5).clamp(8.0, 14.0);
+        Self {
+            font_size,
+            side: (font_size + 3.0).min(bounds.size.height),
+            line_height: (font_size * 1.3).min(bounds.size.height),
+        }
+    }
+}
+
+fn shows_labels(config: &GroupBarsExperimental, group_data: &GroupDisplayData) -> bool {
+    (config.show_titles || config.show_icons) && group_data.group_kind == GroupKind::Horizontal
+}
+
+/// Sets the font of a text layer.
+fn set_font(layer: &CATextLayer, font: &NSFont) {
+    // SAFETY: NSFont is toll-free bridged with CTFont, which this property
+    // accepts.
+    unsafe { layer.setFont(Some(&*(font as *const NSFont as *const CFType))) };
+}
+
 /// Inner state for the indicator view
 pub struct IndicatorState {
     config: GroupBars,
@@ -84,7 +118,61 @@ pub struct IndicatorState {
     separator_layers: Vec<Retained<CALayer>>,
     selected_layer: Option<Retained<CALayer>>,
     label_layers: Vec<LabelLayers>,
+    close_button: Option<CloseButton>,
+    /// The segment under the mouse.
+    hovered_index: Option<usize>,
     click_callback: Option<SegmentClickCallback>,
+    close_callback: Option<SegmentClickCallback>,
+}
+
+/// A square with an ✕ drawn from two crossed strokes.
+struct CloseButton {
+    square: Retained<CALayer>,
+    strokes: [Retained<CALayer>; 2],
+}
+
+impl CloseButton {
+    fn new(parent_layer: &CALayer) -> Self {
+        let square = CALayer::layer();
+        let strokes = [CALayer::layer(), CALayer::layer()];
+        for (stroke, angle) in strokes.iter().zip([1.0, -1.0f64]) {
+            let (sin, cos) = (angle * std::f64::consts::FRAC_PI_4).sin_cos();
+            stroke.setAffineTransform(CGAffineTransform {
+                a: cos,
+                b: sin,
+                c: -sin,
+                d: cos,
+                tx: 0.0,
+                ty: 0.0,
+            });
+            square.addSublayer(stroke);
+        }
+        parent_layer.addSublayer(&square);
+        Self { square, strokes }
+    }
+
+    fn update(&self, frame: CGRect, color: Color) {
+        let side = frame.size.width;
+        self.square.setFrame(frame);
+        self.square.setCornerRadius(side * 0.25);
+        let background = Color {
+            a: (f64::from(color.a) * 0.15) as u8,
+            ..color
+        };
+        self.square.setBackgroundColor(Some(&background.to_nscolor().CGColor()));
+        let stroke_color = Color {
+            a: (f64::from(color.a) * 0.8) as u8,
+            ..color
+        };
+        const STROKE_WIDTH: f64 = 1.5;
+        for stroke in &self.strokes {
+            stroke.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(side * 0.5, STROKE_WIDTH)));
+            stroke.setPosition(CGPoint::new(side / 2.0, side / 2.0));
+            stroke.setCornerRadius(STROKE_WIDTH / 2.0);
+            stroke.setBackgroundColor(Some(&stroke_color.to_nscolor().CGColor()));
+        }
+        self.square.setHidden(false);
+    }
 }
 
 struct LabelLayers {
@@ -129,18 +217,46 @@ objc2::define_class!(
 
             let state = self.ivars().borrow();
             let Some(group_data) = &state.group_data else { return };
+            let bounds = self.bounds();
             let Some(segment_index) = Self::segment_at_point_static(
                 location,
                 group_data,
-                &self.bounds(),
+                &bounds,
             ) else {
                 return
             };
-            let Some(callback) = state.click_callback.clone() else { return };
+            // The button only shows on the hovered tab.
+            let on_close_button = state.hovered_index == Some(segment_index)
+                && shows_labels(&state.experimental, group_data)
+                && Self::close_button_frame(group_data, bounds, segment_index)
+                    .is_some_and(|frame| frame.contains(location));
+            let callback = if on_close_button {
+                state.close_callback.clone()
+            } else {
+                state.click_callback.clone()
+            };
+            let Some(callback) = callback else { return };
 
             // Drop the active borrow before invoking the callback.
             drop(state);
             callback(segment_index);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let location = self.convertPoint_fromView(event.locationInWindow(), None);
+            let hovered_index = {
+                let state = self.ivars().borrow();
+                state.group_data.as_ref().and_then(|group_data| {
+                    Self::segment_at_point_static(location, group_data, &self.bounds())
+                })
+            };
+            self.set_hovered_index(hovered_index);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_hovered_index(None);
         }
     }
 );
@@ -221,6 +337,88 @@ fn corner_radius(config: &GroupBars, bounds: CGRect) -> f64 {
 }
 
 impl ClickableIndicatorView {
+    /// Finds the hovered tab again from where the mouse is now, if a tab was
+    /// hovered.
+    fn refresh_hover(&self) {
+        let hovered_index = {
+            let state = self.ivars().borrow();
+            if state.hovered_index.is_none() {
+                return;
+            }
+            self.window().zip(state.group_data.as_ref()).and_then(|(window, group_data)| {
+                let location =
+                    self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+                Self::segment_at_point_static(location, group_data, &self.bounds())
+            })
+        };
+        self.ivars().borrow_mut().hovered_index = hovered_index;
+    }
+
+    fn set_hovered_index(&self, hovered_index: Option<usize>) {
+        let mut state = self.ivars().borrow_mut();
+        if state.hovered_index != hovered_index {
+            state.hovered_index = hovered_index;
+            drop(state);
+            self.update_close_layer();
+        }
+    }
+
+    /// The close button of a tab, or `None` if the tab is too narrow to fit
+    /// the button beside the icon.
+    fn close_button_frame(
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+        index: usize,
+    ) -> Option<CGRect> {
+        let segment = GroupIndicatorNSView::calculate_segment_frame(group_data, bounds, index);
+        let side = LabelMetrics::new(bounds).side;
+        if segment.size.width < 2.0 * (LABEL_PADDING + side) + LABEL_SPACING {
+            return None;
+        }
+        Some(CGRect::new(
+            CGPoint::new(
+                segment.max().x - LABEL_PADDING - side,
+                segment.mid().y - side / 2.0,
+            ),
+            CGSize::new(side, side),
+        ))
+    }
+
+    /// Shows the close button on the hovered tab of a labeled bar.
+    fn update_close_layer(&self) {
+        let bounds = self.bounds();
+        let Some(parent_layer) = self.layer() else { return };
+        let mut state = self.ivars().borrow_mut();
+        let state = &mut *state;
+        let hovered =
+            state
+                .group_data
+                .as_ref()
+                .zip(state.hovered_index)
+                .filter(|(group_data, index)| {
+                    shows_labels(&state.experimental, group_data) && *index < group_data.total_count
+                });
+        let frame = hovered
+            .and_then(|(group_data, index)| Self::close_button_frame(group_data, bounds, index));
+        // Jump straight to the hovered tab rather than sliding between tabs.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        match frame {
+            Some(frame) => {
+                state
+                    .close_button
+                    .get_or_insert_with(|| CloseButton::new(&parent_layer))
+                    .update(frame, state.experimental.text_color);
+            }
+            None => {
+                if let Some(button) = &state.close_button {
+                    button.square.setHidden(true);
+                }
+            }
+        }
+        CATransaction::commit();
+    }
+
     fn segment_at_point_static(
         point: CGPoint,
         group_data: &GroupDisplayData,
@@ -259,7 +457,10 @@ impl GroupIndicatorNSView {
             separator_layers: Vec::new(),
             selected_layer: None,
             label_layers: Vec::new(),
+            close_button: None,
+            hovered_index: None,
             click_callback: None,
+            close_callback: None,
         };
         let view = ClickableIndicatorView::alloc(mtm).set_ivars(RefCell::new(state));
         // The view fills `root`, which takes `frame`.
@@ -272,6 +473,21 @@ impl GroupIndicatorNSView {
 
         // SAFETY: The mask must not have a superlayer; we use a brand new layer.
         unsafe { parent_layer.setMask(Some(&CALayer::layer())) };
+
+        // Glide is rarely the active app, so track the mouse regardless.
+        let tracking_area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking_area);
 
         let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
         fill_superview(&view);
@@ -323,6 +539,8 @@ impl GroupIndicatorNSView {
         };
 
         self.view.ivars().borrow_mut().group_data = Some(group_data.clone());
+        // The tabs may have shifted under a mouse that hasn't moved.
+        self.view.refresh_hover();
         self.update_layers();
 
         // Animate if selection changed
@@ -338,6 +556,10 @@ impl GroupIndicatorNSView {
             let mut state = self.view.ivars().borrow_mut();
             state.config = config.clone();
             state.experimental = experimental.clone();
+            if !experimental.mouse {
+                // No mouseExited arrives once the bar ignores the mouse.
+                state.hovered_index = None;
+            }
         }
         self.update_backdrop();
         self.update_layers();
@@ -348,8 +570,18 @@ impl GroupIndicatorNSView {
         self.clear_layers();
     }
 
+    /// Forgets the hovered tab.
+    pub fn clear_hover(&mut self) {
+        self.view.set_hovered_index(None);
+    }
+
     pub fn set_click_callback(&mut self, callback: SegmentClickCallback) {
         self.view.ivars().borrow_mut().click_callback = Some(callback);
+    }
+
+    /// Called when the close button of a tab is clicked.
+    pub fn set_close_callback(&mut self, callback: SegmentClickCallback) {
+        self.view.ivars().borrow_mut().close_callback = Some(callback);
     }
 
     pub fn group_data(&self) -> Option<GroupDisplayData> {
@@ -424,6 +656,7 @@ impl GroupIndicatorNSView {
         state.separator_layers.clear();
         state.selected_layer = None;
         state.label_layers.clear();
+        state.close_button = None;
     }
 
     /// Update the layer structure to match current group data
@@ -450,6 +683,7 @@ impl GroupIndicatorNSView {
         self.update_separator_layers(&parent_layer, &group_data, bounds);
         self.update_selected_layer(&parent_layer, &group_data, bounds);
         self.update_label_layers(&parent_layer, &group_data, bounds);
+        self.view.update_close_layer();
     }
 
     /// Lays out the icon and title of each tab. Only tabbed groups are labeled.
@@ -459,19 +693,15 @@ impl GroupIndicatorNSView {
         group_data: &GroupDisplayData,
         bounds: CGRect,
     ) {
-        const PADDING: f64 = 8.0;
-        const ICON_SPACING: f64 = 5.0;
-
         let scale = self.view.window().map_or(2.0, |w| w.backingScaleFactor());
         let mut state = self.view.ivars().borrow_mut();
         let show_titles = state.experimental.show_titles;
         let show_icons = state.experimental.show_icons;
-        let wanted =
-            if (show_titles || show_icons) && group_data.group_kind == GroupKind::Horizontal {
-                group_data.tabs.len().min(group_data.total_count)
-            } else {
-                0
-            };
+        let wanted = if shows_labels(&state.experimental, group_data) {
+            group_data.tabs.len().min(group_data.total_count)
+        } else {
+            0
+        };
         while state.label_layers.len() > wanted {
             state.label_layers.pop().unwrap().remove();
         }
@@ -479,9 +709,7 @@ impl GroupIndicatorNSView {
             state.label_layers.push(LabelLayers::new(parent_layer));
         }
 
-        let font_size = (bounds.size.height * 0.5).clamp(8.0, 14.0);
-        let icon_side = (font_size + 3.0).min(bounds.size.height);
-        let line_height = (font_size * 1.3).min(bounds.size.height);
+        let LabelMetrics { font_size, side, line_height } = LabelMetrics::new(bounds);
         let regular = NSFont::systemFontOfSize(font_size);
         let bold = NSFont::boldSystemFontOfSize(font_size);
         let text_color = state.experimental.text_color;
@@ -493,40 +721,37 @@ impl GroupIndicatorNSView {
         for (index, (layers, tab)) in state.label_layers.iter().zip(&group_data.tabs).enumerate() {
             let is_active = index == group_data.selected_index;
             let segment = Self::calculate_segment_frame(group_data, bounds, index);
-            let mut x = segment.origin.x + PADDING;
-            let max_x = segment.max().x - PADDING;
+            let min_x = segment.origin.x + LABEL_PADDING;
+            let max_x = segment.max().x - LABEL_PADDING;
 
-            let icon = tab.icon.as_ref().filter(|_| show_icons && max_x - x >= icon_side);
+            let icon = tab.icon.as_ref().filter(|_| show_icons && max_x - min_x >= side);
             layers.icon.setHidden(icon.is_none());
             if let Some(icon) = icon {
                 layers.icon.setFrame(CGRect::new(
-                    CGPoint::new(x, segment.mid().y - icon_side / 2.0),
-                    CGSize::new(icon_side, icon_side),
+                    CGPoint::new(min_x, segment.mid().y - side / 2.0),
+                    CGSize::new(side, side),
                 ));
                 // SAFETY: CALayer accepts an NSImage as its contents.
                 unsafe { layers.icon.setContents(Some(icon.as_ref() as &AnyObject)) };
                 layers.icon.setOpacity(if is_active { 1.0 } else { 0.7 });
-                x += icon_side + ICON_SPACING;
             }
 
             layers.title.setHidden(!show_titles);
             if show_titles {
-                // Leave the same room on the right as the icon takes on the
-                // left, so the title stays centered in the segment.
-                let right_inset = x - (segment.origin.x + PADDING);
-                let width = (max_x - right_inset - x).max(0.0);
+                // The icon sits to the left of the title and the close button
+                // to its right; reserving the same room on both sides keeps the
+                // title centered in the segment.
+                let reserved = side + LABEL_SPACING;
+                let width = (max_x - min_x - 2.0 * reserved).max(0.0);
                 layers.title.setFrame(CGRect::new(
-                    CGPoint::new(x, segment.mid().y - line_height / 2.0),
+                    CGPoint::new(min_x + reserved, segment.mid().y - line_height / 2.0),
                     CGSize::new(width, line_height),
                 ));
                 let title = NSString::from_str(tab.title.expose_secret());
-                let font = if is_active { &bold } else { &regular };
-                // SAFETY: NSString and NSFont are toll-free bridged with
-                // CFString and CTFont, which these properties accept.
-                unsafe {
-                    layers.title.setString(Some(&title));
-                    layers.title.setFont(Some(&*(Retained::as_ptr(font) as *const CFType)));
-                }
+                // SAFETY: NSString is toll-free bridged with CFString, which
+                // this property accepts.
+                unsafe { layers.title.setString(Some(&title)) };
+                set_font(&layers.title, if is_active { &bold } else { &regular });
                 layers.title.setFontSize(font_size);
                 let color = if is_active {
                     text_color
@@ -743,6 +968,24 @@ impl GroupIndicatorNSView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_tabs_have_no_close_button() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(400.0, 24.0));
+        let group = |total_count| GroupDisplayData {
+            group_kind: GroupKind::Horizontal,
+            total_count,
+            selected_index: 0,
+            frame: bounds,
+            is_selected: true,
+            tabs: vec![],
+        };
+        let close_button =
+            |count| ClickableIndicatorView::close_button_frame(&group(count), bounds, 0);
+        // A 24pt bar has 15pt squares, so a tab needs 51pt for both of them.
+        assert!(close_button(4).is_some());
+        assert!(close_button(10).is_none());
+    }
 
     #[test]
     fn test_segment_click_detection() {
