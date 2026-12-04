@@ -117,6 +117,9 @@ pub enum Request {
     /// marked `Quiet::Yes` automatically.
     Raise(Vec<WindowId>, CancellationToken, u64, Quiet),
 
+    /// Close the window by pressing its close button, as if the user clicked it.
+    CloseWindow(WindowId),
+
     /// Sent by WindowServer actor when a window is destroyed.
     /// See [`actor::window_server::Event::RegisterWindow`].
     WindowDestroyed(WindowId),
@@ -680,6 +683,10 @@ impl State {
                     ))
                     .unwrap();
             }
+            &mut Request::CloseWindow(wid) => {
+                let window = self.window(wid)?;
+                trace("close_button", &window.elem, || window.elem.close_button())?.press()?;
+            }
             &mut Request::WindowDestroyed(wid) => {
                 self.on_window_destroyed(wid);
             }
@@ -749,7 +756,9 @@ impl State {
                 }
             }
             kAXTitleChangedNotification => {
-                // TODO
+                let Ok(wid) = self.id(&elem) else { return };
+                let Ok(title) = elem.title() else { return };
+                self.send_event(Event::WindowTitleChanged(wid, title.to_string().into()));
             }
             _ => {
                 error!("Unhandled notification {notif:?} on {elem:#?}");

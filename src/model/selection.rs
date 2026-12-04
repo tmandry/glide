@@ -43,6 +43,16 @@ impl Selection {
         result.filter(|info| !info.stop_here).map(|info| info.selected_child)
     }
 
+    /// Makes `node` the last selection of its parent, without changing
+    /// whether the selection stops at the parent.
+    pub(super) fn set_last_selection(&mut self, map: &NodeMap, node: NodeId) {
+        if let Some(parent) = node.parent(map)
+            && let Some(info) = self.nodes.get_mut(parent)
+        {
+            info.selected_child = node;
+        }
+    }
+
     /// Select the node within its parent.
     ///
     /// Returns whether the selection changed.
