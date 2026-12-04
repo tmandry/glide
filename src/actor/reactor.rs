@@ -189,6 +189,13 @@ pub enum Event {
     GroupBarTabClicked(WindowId),
     /// The close button of a group bar tab was clicked.
     GroupBarTabCloseClicked(WindowId),
+    /// On the bar of a group on `space_id`, the tab showing `tab` was dragged to
+    /// the position of the tab showing `onto`.
+    GroupBarTabMoved {
+        space_id: SpaceId,
+        tab: WindowId,
+        onto: WindowId,
+    },
 
     /// A raise request completed. Used by the raise manager to track when
     /// all raise requests in a sequence have finished.
@@ -948,6 +955,9 @@ impl Reactor {
                         ..Default::default()
                     },
                 );
+            }
+            Event::GroupBarTabMoved { space_id, tab, onto } => {
+                self.send_layout_event(LayoutEvent::GroupTabMoved { space_id, tab, onto });
             }
             Event::GroupBarTabCloseClicked(wid) => {
                 if self.windows.contains_key(&wid)

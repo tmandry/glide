@@ -90,6 +90,13 @@ pub enum LayoutEvent {
         frame: CGRect,
     },
     SpaceExposed(SpaceId, CGSize),
+    /// On the bar of a group on `space_id`, the tab showing `tab` was dragged to
+    /// the position of the tab showing `onto`.
+    GroupTabMoved {
+        space_id: SpaceId,
+        tab: WindowId,
+        onto: WindowId,
+    },
     MouseMovedOverWindow {
         over: (SpaceId, WindowId),
         current_main: Option<(SpaceId, WindowId)>,
@@ -727,6 +734,14 @@ impl LayoutManager {
                             &self.config,
                         );
                     }
+                }
+            }
+            LayoutEvent::GroupTabMoved { space_id, tab, onto } => {
+                if let Some(mapping) = self.layout_mapping.get_mut(&space_id)
+                    && self.tree.can_move_tab(mapping.active_layout(), tab, onto)
+                {
+                    let layout = mapping.prepare_modify(&mut self.tree);
+                    self.tree.move_tab(layout, tab, onto);
                 }
             }
             LayoutEvent::MouseMovedOverWindow {
@@ -1961,6 +1976,48 @@ mod tests {
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
         assert_eq!(three_columns, mgr.scene(space, screen2).draw());
+    }
+
+    #[test]
+    fn it_keeps_a_tab_reorder_to_its_screen_size() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 3);
+        let wid = |idx| WindowId::new(pid, idx);
+        let tabs = |mgr: &LayoutManager, screen| {
+            let (_, groups) =
+                mgr.calculate_layout_and_groups(space, screen, &Config::default(), Instant::now());
+            groups[0].windows.clone()
+        };
+
+        let screen1 = rect(0, 0, 120, 120);
+        _ = mgr.handle_event(SpaceExposed(space, screen1.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        _ = mgr.handle_event(WindowFocused(vec![space], wid(1)));
+        _ = mgr.handle_command(Some(space), &[space], Group(Orientation::Horizontal));
+        assert_eq!(tabs(&mgr, screen1), [wid(1), wid(2), wid(3)]);
+
+        // The second screen size starts out sharing the layout.
+        let screen2 = rect(0, 0, 1200, 1200);
+        _ = mgr.handle_event(SpaceExposed(space, screen2.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        _ = mgr.handle_event(GroupTabMoved {
+            space_id: space,
+            tab: wid(1),
+            onto: wid(3),
+        });
+        assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen1.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        assert_eq!(tabs(&mgr, screen1), [wid(1), wid(2), wid(3)]);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen2.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);
     }
 
     #[test]
