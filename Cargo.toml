@@ -79,6 +79,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSText",
+    "NSTrackingArea",
     "NSTextField",
     "NSView",
     "NSVisualEffectView",
@@ -92,6 +93,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
     "CALayer",
     "CATextLayer",
+    "CATransaction",
     "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
