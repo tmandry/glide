@@ -315,3 +315,61 @@ fn switching_desktops_raises_nothing_when_the_order_already_matches() {
         );
     });
 }
+
+#[test]
+fn window_promoted_from_below_normal_layer_on_activation_is_tiled() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 1);
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+        sim.scene().assert("A1").fills_screen();
+
+        // App B launches, then loses focus to A before opening its window at layer -1.
+        let b = sim.launch_app("B");
+        sim.run();
+        sim.click_window("A1");
+        sim.run();
+        sim.open_window_at_layer(b, "B1", -1);
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
+        sim.scene().assert("A1").fills_screen();
+
+        // Promoting B1 to layer 0 and clicking it activates B; Glide should tile it.
+        sim.set_window_layer("B1", 0);
+        sim.click_window("B1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "B1"], "{schedule:?}");
+        sim.scene().assert("A1").left_of("B1").same_size_as("B1");
+    });
+}
+
+#[test]
+fn window_promoted_from_below_normal_layer_on_main_window_change_is_tiled() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 1);
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+        sim.scene().assert("A1").fills_screen();
+
+        // Same app opens A2 at layer -1, then A1 regains main-window status.
+        sim.open_window_at_layer(a, "A2", -1);
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
+        sim.click_window("A1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
+
+        // Promoting A2 to layer 0 and clicking it changes the main window without changing the active app.
+        sim.set_window_layer("A2", 0);
+        sim.click_window("A2");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+    });
+}

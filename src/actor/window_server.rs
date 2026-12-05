@@ -34,8 +34,8 @@ const LAYER_STATUS: i32 = 8; // kCGStatusWindowLevel (used by some panels)
 /// server before sending them on to the Reactor via the SpaceManager.
 pub struct WindowServer {
     screen_cache: ScreenCache,
-    /// Window server IDs currently visible on screen.
-    visible_window_ids: Vec<WindowServerId>,
+    /// Window server IDs and layers currently visible on screen.
+    visible_windows: Vec<(WindowServerId, i32)>,
     sm_tx: space_manager::Sender,
     wm_tx: wm_controller::Sender,
     skylight_tx: SkylightSender,
@@ -107,7 +107,7 @@ impl WindowServer {
     ) -> Self {
         Self {
             screen_cache: ScreenCache::new(),
-            visible_window_ids: vec![],
+            visible_windows: vec![],
             sm_tx,
             wm_tx,
             skylight_tx,
@@ -158,6 +158,7 @@ impl WindowServer {
                 self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
             }
             Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
+                self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::ApplicationMainWindowChanged(
                     pid, wid, quiet,
                 ));
@@ -187,7 +188,12 @@ impl WindowServer {
                     visible_windows,
                 });
             }
-            Event::ReactorEvent(event) => self.send_reactor_event(event),
+            Event::ReactorEvent(event) => {
+                if let reactor::Event::ApplicationActivated(pid, _) = event {
+                    self.send_windows_on_screen_if_changed(Some(pid));
+                }
+                self.send_reactor_event(event);
+            }
         }
     }
 
@@ -275,11 +281,11 @@ impl WindowServer {
     }
 
     /// Queries the window server for visible windows and sends a
-    /// `WindowsOnScreenUpdated` event if the list changed.
+    /// `WindowsOnScreenUpdated` event if the list or any window's layer changed.
     fn send_windows_on_screen_if_changed(&mut self, pid: Option<pid_t>) {
-        let prev = mem::take(&mut self.visible_window_ids);
+        let prev = mem::take(&mut self.visible_windows);
         let on_screen = self.get_windows_on_screen();
-        if self.visible_window_ids != prev {
+        if self.visible_windows != prev {
             self.send_reactor_event(reactor::Event::WindowsOnScreenUpdated { pid, on_screen });
         }
     }
@@ -290,7 +296,7 @@ impl WindowServer {
             .into_iter()
             .filter(|w| matches!(w.layer, LAYER_NORMAL | LAYER_FLOATING | LAYER_STATUS))
             .collect();
-        self.visible_window_ids = windows.iter().map(|w| w.id).collect();
+        self.visible_windows = windows.iter().map(|w| (w.id, w.layer)).collect();
         WindowsOnScreen::new(windows)
     }
 
@@ -652,5 +658,38 @@ mod tests {
             )),
             "{reactor_events:?}"
         );
+    }
+
+    #[test]
+    fn layer_change_refreshes_on_main_window_change_and_activation() {
+        let mut h = TestHarness::new();
+        set_mock_windows(vec![make_window(1, -1)]);
+        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.drain_sm();
+
+        // Layer -1 -> 0 is detected on ApplicationMainWindowChanged.
+        set_mock_windows(vec![make_window(1, LAYER_NORMAL)]);
+        h.on_event(Event::ApplicationMainWindowChanged(
+            1,
+            Some(WindowId::new(1, 1)),
+            Quiet::No,
+        ));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        let updates = find_windows_on_screen_updated(&reactor_events);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].info[0].layer, LAYER_NORMAL);
+
+        // Layer 0 -> 3 -> 0 without changing window IDs is detected on ApplicationActivated.
+        set_mock_windows(vec![make_window(1, LAYER_FLOATING)]);
+        h.on_event(Event::ReactorEvent(reactor::Event::ApplicationActivated(
+            1,
+            Quiet::No,
+        )));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        let updates = find_windows_on_screen_updated(&reactor_events);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].info[0].layer, LAYER_FLOATING);
     }
 }
