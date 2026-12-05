@@ -363,6 +363,15 @@ impl LayoutTree {
         self.tree.data.window.at(node)
     }
 
+    pub fn selected_window_under(&self, mut node: NodeId) -> Option<WindowId> {
+        loop {
+            if let Some(wid) = self.window_at(node) {
+                return Some(wid);
+            }
+            node = self.tree.data.selection.last_selection(self.map(), node)?;
+        }
+    }
+
     #[allow(dead_code)]
     pub fn add_container(&mut self, parent: NodeId, kind: ContainerKind) -> NodeId {
         let node = self.tree.mk_node().push_back(parent);
