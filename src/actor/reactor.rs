@@ -3619,31 +3619,25 @@ pub mod tests {
         );
     }
 
-    /// One screen with two settled windows of app 1, the first of them focused.
-    fn reactor_with_two_windows() -> (Apps, Reactor, SpaceId) {
+    /// One screen with `count` settled windows of app 1, the first of them focused.
+    fn reactor_with_windows(count: usize) -> (Apps, Reactor) {
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         let space = SpaceId::new(1);
-        reactor.handle_event(Event::ScreenParametersChanged {
-            frames: vec![CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.))],
-            spaces: vec![Some(space)],
-            scale_factors: vec![2.0],
-            converter: CoordinateConverter::default(),
-            on_screen: Default::default(),
-        });
+        reactor.handle_event(one_screen(space));
         let focused = WindowId::new(1, 1);
-        reactor.handle_events(apps.make_app_with_opts(1, make_windows(2), Some(focused), true));
+        reactor.handle_events(apps.make_app_with_opts(1, make_windows(count), Some(focused), true));
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.handle_event(Event::StartupComplete);
         apps.simulate_until_quiet(&mut reactor);
-        (apps, reactor, space)
+        (apps, reactor)
     }
 
     // TODO(#331): Port these focus-follows-mouse tests to simulator scenarios
     // once the simulator supports cursor-driven focus.
     #[test]
     fn it_defers_mouse_focus_until_moving_windows_settle() {
-        let (mut apps, mut reactor, _) = reactor_with_two_windows();
+        let (mut apps, mut reactor) = reactor_with_windows(2);
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
         let (mouse_tx, mut mouse_rx) = crate::actor::channel();
@@ -3679,6 +3673,31 @@ pub mod tests {
             panic!("unexpected raise event: {event:?}");
         };
         assert_eq!(focus_window.map(|(wid, _)| wid), Some(WindowId::new(1, 2)));
+    }
+
+    #[test]
+    fn it_focuses_a_still_window_hovered_during_an_animation() {
+        let (_apps, mut reactor) = reactor_with_windows(3);
+
+        let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
+        reactor.raise_manager_tx = raise_manager_tx;
+
+        // Swapping windows 1 and 2 leaves window 3 settled.
+        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveNode(
+            Direction::Right,
+        ))));
+        while raise_manager_rx.try_recv().is_ok() {}
+
+        // Hovering window 3 while 1 and 2 are moving focuses it immediately.
+        reactor.handle_event(Event::MouseMovedOverWindow(WindowServerId::new(3), Some(1)));
+        let event = raise_manager_rx
+            .try_recv()
+            .expect("a still window hovered during an animation should be focused")
+            .1;
+        let raise::Event::RaiseRequest(RaiseRequest { focus_window, .. }) = event else {
+            panic!("unexpected raise event: {event:?}");
+        };
+        assert_eq!(focus_window.map(|(wid, _)| wid), Some(WindowId::new(1, 3)));
     }
 
     #[test]
