@@ -259,7 +259,6 @@ pub struct Reactor {
     /// into the next animation alongside the continuously calculated layout.
     pending_frame_overrides: HashMap<WindowId, CGRect>,
     pending_hover: Option<WindowId>,
-    pending_focus: bool,
     requested_focus: Option<WindowId>,
     windows: HashMap<WindowId, WindowState>,
     window_server_info: HashMap<WindowServerId, WindowServerInfo>,
@@ -456,7 +455,6 @@ impl Reactor {
             layout,
             pending_frame_overrides: HashMap::default(),
             pending_hover: None,
-            pending_focus: false,
             requested_focus: None,
             windows: HashMap::default(),
             window_ids: HashMap::default(),
@@ -577,25 +575,7 @@ impl Reactor {
         !self.windows.get(&wid).is_some_and(|window| window.moving)
     }
 
-    fn awaiting_requested_focus(&self, now: Instant) -> bool {
-        self.requested_focus.is_some_and(|wid| !self.is_settled(wid, now))
-    }
-
     fn apply_settled(&mut self, now: Instant) {
-        if self.pending_focus {
-            match self.main_window() {
-                Some(wid) if !self.is_settled(wid, now) => {}
-                Some(wid) => {
-                    let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-                    self.focus_main_window(spaces, wid, now);
-                    self.update_active_screen();
-                    if !self.in_drag {
-                        self.update_layout(&[], false, now);
-                    }
-                }
-                None => self.pending_focus = false,
-            }
-        }
         if let Some(wid) = self.pending_hover
             && self.is_settled(wid, now)
         {
@@ -623,7 +603,7 @@ impl Reactor {
                 main_window: _,
             } => {
                 self.apps.insert(pid, AppState { info, handle });
-                self.on_windows_discovered(pid, visible_windows, vec![], now);
+                self.on_windows_discovered(pid, visible_windows, vec![]);
             }
             Event::StartupComplete => {
                 self.send_layout_event(LayoutEvent::AppsRunningUpdated(
@@ -650,7 +630,7 @@ impl Reactor {
                 // Handled by MainWindowTracker.
             }
             Event::WindowsDiscovered { pid, new, known_visible } => {
-                self.on_windows_discovered(pid, new, known_visible, now);
+                self.on_windows_discovered(pid, new, known_visible);
             }
             Event::WindowCreated(wid, window, mouse_state, server_info) => {
                 // TODO: It's possible for a window to be on multiple spaces
@@ -891,7 +871,7 @@ impl Reactor {
                 }
                 if let Some(main_window) = self.main_window() {
                     let spaces = spaces.iter().copied().flatten().collect();
-                    self.focus_main_window(spaces, main_window, now);
+                    self.focus_main_window(spaces, main_window);
                 }
                 self.update_active_screen();
                 self.update_visible_windows();
@@ -998,7 +978,7 @@ impl Reactor {
                     // selection back to the window that has it.
                     self.requested_focus = None;
                     let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-                    self.focus_main_window(spaces, main_window, now);
+                    self.focus_main_window(spaces, main_window);
                 }
             }
             Event::RaiseTimeout { sequence_id } => {
@@ -1063,9 +1043,8 @@ impl Reactor {
         }
         if let Some(raised_window) = raised_window {
             let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
-            if self.focus_main_window(spaces, raised_window, now) {
-                self.update_active_screen();
-            }
+            self.focus_main_window(spaces, raised_window);
+            self.update_active_screen();
         }
         if !self.in_drag {
             self.update_layout(&animation_focus_wids, is_resize, now);
@@ -1175,7 +1154,6 @@ impl Reactor {
         pid: pid_t,
         new: Vec<(WindowId, WindowInfo)>,
         _known_visible: Vec<WindowId>,
-        now: Instant,
     ) {
         // Note that we rely on the window server info, not accessibility, to
         // tell us which windows are visible.
@@ -1202,7 +1180,7 @@ impl Reactor {
         // sure the layout knows it's focused.
         if let Some(main_window) = self.main_window() {
             if main_window.pid == pid {
-                self.focus_main_window(spaces, main_window, now);
+                self.focus_main_window(spaces, main_window);
             }
         }
     }
@@ -1327,19 +1305,10 @@ impl Reactor {
         true
     }
 
-    /// Returns false if this waits for the window to settle: while a window we
-    /// asked to focus is moving, apps with their own focus-follows-mouse report
-    /// the windows passing under the cursor as main.
-    fn focus_main_window(&mut self, spaces: Vec<SpaceId>, wid: WindowId, now: Instant) -> bool {
-        if !self.is_settled(wid, now) && self.awaiting_requested_focus(now) {
-            debug!(?wid, "Deferring focus change to a moving window");
-            self.pending_focus = true;
-            return false;
-        }
-        self.pending_focus = false;
+    /// Reports `wid` as focused to the layout.
+    fn focus_main_window(&mut self, spaces: Vec<SpaceId>, wid: WindowId) {
         let requested = self.requested_focus.take() == Some(wid);
         self.send_layout_event(LayoutEvent::WindowFocused(spaces, wid, requested));
-        true
     }
 
     fn send_layout_event(&mut self, event: LayoutEvent) {
@@ -3710,31 +3679,6 @@ pub mod tests {
             panic!("unexpected raise event: {event:?}");
         };
         assert_eq!(focus_window.map(|(wid, _)| wid), Some(WindowId::new(1, 2)));
-    }
-
-    #[test]
-    fn it_defers_app_focus_changes_while_a_requested_focus_is_moving() {
-        let (mut apps, mut reactor, space) = reactor_with_two_windows();
-        let moved = WindowId::new(1, 1);
-        let other = WindowId::new(1, 2);
-        assert_eq!(reactor.layout.selected_window(space), Some(moved));
-
-        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveNode(
-            Direction::Right,
-        ))));
-
-        // While the windows swap, the app reports the windows passing under
-        // the cursor as main.
-        for wid in [other, moved] {
-            reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(wid), Quiet::No));
-            assert_eq!(reactor.layout.selected_window(space), Some(moved));
-        }
-
-        apps.simulate_until_quiet(&mut reactor);
-        assert_eq!(reactor.layout.selected_window(space), Some(moved));
-
-        reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(other), Quiet::No));
-        assert_eq!(reactor.layout.selected_window(space), Some(other));
     }
 
     #[test]
