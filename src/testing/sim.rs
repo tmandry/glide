@@ -15,6 +15,7 @@
 
 mod glide;
 mod mac;
+mod ws_thread;
 
 #[cfg(test)]
 mod tests;
@@ -310,8 +311,14 @@ impl Sim {
             self.inboxes
                 .iter()
                 .filter(|(_, q)| !q.is_empty())
+                .filter(|&(&a, _)| {
+                    !matches!(a, Actor::WindowServer if self.glide.window_server_is_calling())
+                })
                 .map(|(&a, _)| Process::Glide(a)),
         );
+        if self.glide.window_server_is_calling() {
+            ready.insert(Process::Glide(Actor::WindowServer));
+        }
         ready.extend(self.glide.woken_apps().map(Process::Glide));
         if self.glide.raise_timeout_due() {
             ready.insert(Process::Glide(Actor::RaiseManager));
@@ -336,7 +343,12 @@ impl Sim {
         };
         match process {
             Process::Glide(actor) => {
-                let message = self.inboxes.get_mut(&actor).and_then(|inbox| inbox.pop_front());
+                let calling =
+                    matches!(actor, Actor::WindowServer if self.glide.window_server_is_calling());
+                let message = match calling {
+                    true => None,
+                    false => self.inboxes.get_mut(&actor).and_then(|inbox| inbox.pop_front()),
+                };
                 self.glide.deliver(actor, message, &self.mac);
             }
             Process::Mac(process) => {
