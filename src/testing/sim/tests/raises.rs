@@ -184,10 +184,11 @@ fn raises_across_apps_end_on_the_last_one() {
     }
 }
 
-// TODO: Fails under `Schedule::MacFirst` for `[Right, Left, Right]` with
-// `gap = 15`. The first command's raise is reported with `Quiet::No` and
-// reaches the reactor after the second command has moved the selection on,
-// reverting the selection so the third command starts from the wrong window.
+// TODO: Fails under `Schedule::Seeded(17)` (requires `GLIDE_SIM_SEED_FACTOR=3`)
+// for `[Right, Left, Right]` with `gap = 15`. The first command's raise is
+// reported with `Quiet::No` and reaches the reactor after the second command
+// has moved the selection on, reverting the selection so the third command
+// starts from the wrong window.
 #[test]
 #[ignore]
 fn raises_across_apps_with_time_between_end_on_the_last_one() {
@@ -229,12 +230,24 @@ fn only_the_last_window_of_a_raise_is_reported() {
             assert_eq!(a_raises.len(), 2, "{context}: {raised:?}");
             assert_eq!(a_raises[1], selected, "{context}: {raised:?}");
 
-            // Only the selected window's main-window change is reported with `Quiet::No`.
+            // Only the selected window's main-window change is reported with
+            // `Quiet::No`. The two apps' actors may report in either order.
             let other = if selected == "A1" { "A2" } else { "A1" };
+            let reports = &sim.focus_reports_from_app_actors()[reports..];
+            let (from_a, from_b): (Vec<_>, Vec<_>) =
+                reports.iter().cloned().partition(|report| match report {
+                    FocusReport::App(name, _) | FocusReport::Window(name, _) => {
+                        name.starts_with('A')
+                    }
+                });
             assert_eq!(
-                sim.focus_reports_from_app_actors()[reports..],
+                from_b,
+                [FocusReport::Window("B1".into(), Quiet::Yes)],
+                "{context}"
+            );
+            assert_eq!(
+                from_a,
                 [
-                    FocusReport::Window("B1".into(), Quiet::Yes),
                     FocusReport::App("A".into(), Quiet::Yes),
                     FocusReport::Window(other.into(), Quiet::Yes),
                     FocusReport::Window(selected.into(), Quiet::No),
@@ -258,11 +271,12 @@ fn an_activation_after_its_deadline_is_not_quiet() {
         sim.run();
         let reports = sim.focus_reports_from_app_actors().len();
 
-        // Delay A past the raise timeout so its activation arrives late and is
-        // reported with `Quiet::No`. Depending on the schedule, the raise times
-        // out either before or after A raises A1 and A2.
+        // Delay A enough that its activation arrives after the raise timeout
+        // (reported with `Quiet::No`), but not so much that the raise times out
+        // before requesting activation. Depending on the schedule, the raise
+        // times out either before or after A raises A1 and A2.
         let a = sim.app("A");
-        sim.set_app_delay(a, Duration::from_secs(1));
+        sim.set_app_delay(a, Duration::from_millis(75));
         sim.command(LayoutCommand::ToggleFocusFloating);
         sim.run();
 
@@ -302,11 +316,11 @@ fn the_user_activating_an_app_after_a_failed_activation_moves_the_selection() {
         sim.set_ignores_make_key(a, true);
         sim.command(LayoutCommand::ToggleFocusFloating);
         // Call `sim.sim.run()` directly to skip `Harness::check_invariants`:
-        // Glide's selection and the key window disagree until the user acts.
+        // the raise times out, and Glide's selection and the key window
+        // disagree until the user acts.
         sim.sim.run();
         sim.set_ignores_make_key(a, false);
-        // Advance past the raise timeout, still skipping invariants until the
-        // user clicks.
+        // Wait past the raise's activation window before the user clicks.
         sim.sim.wait(Duration::from_secs(2));
 
         sim.click_window("A1");
@@ -335,6 +349,32 @@ fn raise_of_a_closing_window_settles() {
                 selected.is_some() && selected.as_ref() != Some(&commanded),
                 "{context}"
             );
+        });
+    }
+}
+/// Glide raises a window of one app and focuses a window of another, and the
+/// first app is slow enough that Glide may give up on it.
+#[test]
+fn a_slow_app_in_a_raise_across_apps_does_not_take_the_focus() {
+    for delay in [50, 150, 300, 1000] {
+        Schedule::each(|schedule| {
+            let mut sim = row(schedule, &[("A", &["A1"]), ("B", &["B1"]), ("C", &["C1"])]);
+            sim.expect_floating("C1");
+            sim.command(LayoutCommand::ToggleWindowFloating);
+            sim.run();
+            sim.click_window("B1");
+            sim.run();
+            sim.command(LayoutCommand::ToggleFocusFloating);
+            sim.run();
+
+            // Going back to the tiled windows raises A1 and focuses B1.
+            let a = sim.app("A");
+            sim.set_app_delay(a, Duration::from_millis(delay));
+            sim.command(LayoutCommand::ToggleFocusFloating);
+            sim.run();
+            let context = format!("{schedule:?} with {delay}ms");
+            assert_eq!(sim.key_window().as_deref(), Some("B1"), "{context}");
+            assert_eq!(sim.selected().as_deref(), Some("B1"), "{context}");
         });
     }
 }
