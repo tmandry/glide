@@ -173,7 +173,17 @@ impl WindowServer {
                 main_window,
                 visible_windows,
             } => {
-                let on_screen = self.get_windows_on_screen();
+                let mut on_screen = self.get_windows_on_screen();
+                // The app can list a window it has just ordered in before the
+                // window server has put it on screen.
+                let not_on_screen: Vec<_> = visible_windows
+                    .iter()
+                    .flat_map(|(_, info)| info.sys_id)
+                    .filter(|wsid| !on_screen.visible.contains(wsid))
+                    .collect();
+                on_screen
+                    .info
+                    .extend(not_on_screen.into_iter().flat_map(|wsid| self.get_window(wsid)));
                 self.send_reactor_event(reactor::Event::WindowsOnScreenUpdated {
                     pid: Some(pid),
                     on_screen,
