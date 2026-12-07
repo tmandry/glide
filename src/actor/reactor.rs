@@ -151,6 +151,10 @@ pub enum Event {
     // TODO: Consider replacing with WindowsOnScreenUpdated.
     WindowBecameVisible(WindowId),
     WindowDestroyed(WindowId),
+    WindowTitleChanged(
+        WindowId,
+        #[serde(serialize_with = "redact::expose_secret")] Secret<String>,
+    ),
     /// Window was moved or resized.
     ///
     /// We check if the mouse is held down to detect an entered drag. We can't
@@ -347,7 +351,6 @@ pub struct TransactionId(u32);
 
 #[derive(Debug)]
 struct WindowState {
-    #[allow(unused)]
     title: Secret<String>,
     /// The last known frame of the window. Always includes the last write.
     ///
@@ -681,6 +684,17 @@ impl Reactor {
                 {
                     window.moving = false;
                 }
+                return;
+            }
+            Event::WindowTitleChanged(wid, title) => {
+                if let Some(window) = self.windows.get_mut(&wid)
+                    && window.title.expose_secret() != title.expose_secret()
+                {
+                    window.title = title.clone();
+                    self.group_indicators_tx
+                        .send(group_bars::Event::WindowTitleChanged(wid, title));
+                }
+                // A title doesn't affect the layout.
                 return;
             }
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
@@ -1510,8 +1524,20 @@ impl Reactor {
             let (result, groups) =
                 self.layout.calculate_layout_and_groups(space, screen.frame, &self.config, now);
 
-            self.group_indicators_tx
-                .send(group_bars::Event::GroupsUpdated { space_id: space, groups });
+            let titles = if self.config.settings.experimental.group_bars.show_titles {
+                groups
+                    .iter()
+                    .flat_map(|group| &group.windows)
+                    .filter_map(|wid| Some((*wid, self.windows.get(wid)?.title.clone())))
+                    .collect()
+            } else {
+                HashMap::default()
+            };
+            self.group_indicators_tx.send(group_bars::Event::GroupsUpdated {
+                space_id: space,
+                groups,
+                titles,
+            });
 
             targets
                 .extend(result.into_iter().map(|(wid, frame)| (wid, (frame, screen.scale_factor))));
