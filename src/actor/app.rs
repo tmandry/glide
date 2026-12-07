@@ -765,7 +765,10 @@ impl State {
             }
             kAXWindowMiniaturizedNotification | kAXWindowDeminiaturizedNotification => {
                 if let Ok(wid) = self.id(&elem) {
-                    self.send_ws_request(window_server::Event::WindowVisibilityChanged(wid));
+                    let minimized = notif == kAXWindowMiniaturizedNotification;
+                    self.send_ws_request(window_server::Event::WindowVisibilityChanged(
+                        wid, minimized,
+                    ));
                 }
             }
             kAXTitleChangedNotification => {
