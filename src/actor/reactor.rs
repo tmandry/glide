@@ -625,11 +625,16 @@ impl Reactor {
                 }
                 self.send_layout_event(LayoutEvent::AppClosed(pid));
             }
+            Event::ApplicationMainWindowChanged(_, Some(wid), _) => {
+                if !self.expose_active {
+                    self.add_window_if_untracked(wid, &mut animation_focus_wids);
+                }
+            }
             Event::ApplicationActivated(..)
             | Event::ApplicationDeactivated(..)
             | Event::ApplicationGloballyActivated(..)
             | Event::ApplicationGloballyDeactivated(..)
-            | Event::ApplicationMainWindowChanged(..) => {
+            | Event::ApplicationMainWindowChanged(_, None, _) => {
                 // Handled by MainWindowTracker.
             }
             Event::WindowsDiscovered { pid, new, known_visible } => {
@@ -657,13 +662,7 @@ impl Reactor {
                 None => self.update_complete_window_server_info(on_screen),
             },
             Event::WindowBecameVisible(wid) => {
-                if self.window_is_tracked(wid)
-                    && let Some(space) = self.layout_space_for_window(wid)
-                    && let Some(info) = self.layout_window_info(wid)
-                {
-                    animation_focus_wids.push(wid);
-                    self.send_layout_event(LayoutEvent::WindowAdded(space, wid, info));
-                }
+                self.add_window_if_untracked(wid, &mut animation_focus_wids);
             }
             Event::WindowDestroyed(wid) => {
                 if self.resizing_window == Some(wid) {
@@ -1060,6 +1059,9 @@ impl Reactor {
             }
         }
         if let Some(raised_window) = raised_window {
+            if !self.expose_active {
+                self.add_window_if_untracked(raised_window, &mut animation_focus_wids);
+            }
             let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
             self.focus_main_window(spaces, raised_window);
             self.update_active_screen();
@@ -1298,6 +1300,17 @@ impl Reactor {
             ax_role: window.ax_role.clone(),
             ax_subrole: window.ax_subrole.clone(),
         })
+    }
+
+    fn add_window_if_untracked(&mut self, wid: WindowId, animation_focus_wids: &mut Vec<WindowId>) {
+        if self.window_is_tracked(wid)
+            && let Some(space) = self.layout_space_for_window(wid)
+            && !self.layout.has_window(space, wid)
+            && let Some(info) = self.layout_window_info(wid)
+        {
+            animation_focus_wids.push(wid);
+            self.send_layout_event(LayoutEvent::WindowAdded(space, wid, info));
+        }
     }
 
     fn update_active_screen(&mut self) {

@@ -1570,6 +1570,14 @@ impl LayoutManager {
         self.try_layout(space).is_some()
     }
 
+    /// Whether `wid` is currently tracked on `space` (either tiled or floating).
+    pub fn has_window(&self, space: SpaceId, wid: WindowId) -> bool {
+        self.floating_windows.contains(&wid)
+            || self
+                .try_layout(space)
+                .is_some_and(|layout| self.tree.window_node(layout, wid).is_some())
+    }
+
     fn layout(&self, space: SpaceId) -> LayoutId {
         self.try_layout(space).unwrap()
     }

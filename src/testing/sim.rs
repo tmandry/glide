@@ -192,6 +192,15 @@ impl Sim {
         self.user().open_window_with(pid, title, traits);
     }
 
+    pub fn open_window_at_layer(&mut self, pid: pid_t, title: &str, layer: i32) {
+        self.user().open_window_at_layer(pid, title, layer);
+    }
+
+    pub fn set_window_layer(&mut self, title: &str, layer: i32) {
+        let mut mac = self.user();
+        let wsid = mac.window_titled(title);
+        mac.set_window_layer(wsid, layer);
+    }
     pub fn close_window(&mut self, title: &str) {
         let mut mac = self.user();
         let wsid = mac.window_titled(title);

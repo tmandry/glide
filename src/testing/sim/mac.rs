@@ -73,6 +73,8 @@ pub enum Message {
     DestroyWindow(WindowServerId),
     /// From an app: the window has this frame now.
     SetFrame(WindowServerId, CGRect),
+    /// From an app: the window is on this layer now.
+    SetLayer(WindowServerId, i32),
     /// From an app: move the window in front of all windows if the flag is
     /// `true`, or only in front of the app's other on-screen windows if
     /// `false`.
@@ -220,6 +222,7 @@ pub struct WindowServer {
 
 struct ServerWindow {
     pid: pid_t,
+    layer: i32,
     frame: CGRect,
     /// Unset until the window's app puts it on screen.
     desktop: Option<SpaceId>,
@@ -244,13 +247,14 @@ impl WindowServer {
 
     /// Make a window for `pid`. It has no desktop or frame until the app puts
     /// it on screen.
-    fn new_window(&mut self, pid: pid_t) -> WindowServerId {
+    fn new_window(&mut self, pid: pid_t, layer: i32) -> WindowServerId {
         let wsid = WindowServerId::new(self.next_wsid);
         self.next_wsid += 1;
         self.windows.insert(
             wsid,
             ServerWindow {
                 pid,
+                layer,
                 frame: CGRect::ZERO,
                 desktop: None,
                 minimized: false,
@@ -313,6 +317,11 @@ impl WindowServer {
             Message::SetFrame(wsid, frame) => {
                 if let Some(window) = self.windows.get_mut(&wsid) {
                     window.frame = frame;
+                }
+            }
+            Message::SetLayer(wsid, layer) => {
+                if let Some(window) = self.windows.get_mut(&wsid) {
+                    window.layer = layer;
                 }
             }
             Message::OrderFront(wsid, in_front_of_all) => {
@@ -431,7 +440,7 @@ impl WindowServer {
         Some(WindowServerInfo {
             id: wsid,
             pid: window.pid,
-            layer: 0,
+            layer: window.layer,
             frame: window.frame,
             spaces: window.desktop.into_iter().collect(),
         })
@@ -817,13 +826,13 @@ impl Mac {
 
     /// Have an app open a window.
     pub fn open_window(&mut self, pid: pid_t, title: &str) -> WindowServerId {
-        self.open_window_ordered(pid, title, WindowTraits::default(), false)
+        self.open_window_ordered(pid, title, WindowTraits::default(), false, 0)
     }
 
     /// Open a window in `pid`, sending `kAXMainWindowChangedNotification`
     /// before `kAXWindowCreatedNotification`.
     pub fn open_window_main_first(&mut self, pid: pid_t, title: &str) -> WindowServerId {
-        self.open_window_ordered(pid, title, WindowTraits::default(), true)
+        self.open_window_ordered(pid, title, WindowTraits::default(), true, 0)
     }
 
     /// Open a window in `pid` configured with `traits`.
@@ -833,7 +842,12 @@ impl Mac {
         title: &str,
         traits: WindowTraits,
     ) -> WindowServerId {
-        self.open_window_ordered(pid, title, traits, false)
+        self.open_window_ordered(pid, title, traits, false, 0)
+    }
+
+    /// Have an app open a window at a specific window server layer.
+    pub fn open_window_at_layer(&mut self, pid: pid_t, title: &str, layer: i32) -> WindowServerId {
+        self.open_window_ordered(pid, title, WindowTraits::default(), false, layer)
     }
 
     fn open_window_ordered(
@@ -842,12 +856,19 @@ impl Mac {
         title: &str,
         traits: WindowTraits,
         main_first: bool,
+        layer: i32,
     ) -> WindowServerId {
-        let wsid = self.window_server.new_window(pid);
+        let wsid = self.window_server.new_window(pid, layer);
         let app = self.apps.get_mut(&pid).expect("app is not running");
         app.open_window(wsid, title, traits, main_first, &mut self.out);
         self.route();
         wsid
+    }
+
+    /// Change a window's window server layer.
+    pub fn set_window_layer(&mut self, wsid: WindowServerId, layer: i32) {
+        self.out.send(Process::WindowServer, Message::SetLayer(wsid, layer));
+        self.route();
     }
 
     pub fn close_window(&mut self, wsid: WindowServerId) {

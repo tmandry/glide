@@ -84,6 +84,7 @@ impl Harness {
         let on_screen: BTreeMap<String, CGRect> = window_server
             .windows_on_screen()
             .iter()
+            .filter(|w| w.layer == 0)
             .map(|w| (mac.title(w.id).unwrap().to_owned(), w.frame))
             .filter(|(title, _)| !self.floating.contains(title))
             .collect();
