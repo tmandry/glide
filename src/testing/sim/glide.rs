@@ -247,10 +247,10 @@ impl Glide {
                 let report = {
                     let mac = mac.borrow();
                     match event {
-                        reactor::Event::ApplicationActivated(pid, quiet) => {
+                        reactor::Event::ApplicationActivated(pid, quiet, _) => {
                             mac.app_name(pid).map(|name| FocusReport::App(name.to_owned(), quiet))
                         }
-                        reactor::Event::ApplicationMainWindowChanged(_, Some(wid), quiet) => wid
+                        reactor::Event::ApplicationMainWindowChanged(_, Some(wid), quiet, _) => wid
                             .wsid()
                             .and_then(|wsid| mac.title(wsid))
                             .map(|title| FocusReport::Window(title.to_owned(), quiet)),

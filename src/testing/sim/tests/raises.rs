@@ -184,13 +184,7 @@ fn raises_across_apps_end_on_the_last_one() {
     }
 }
 
-// TODO: Fails under `Schedule::Seeded(17)` (requires `GLIDE_SIM_SEED_FACTOR=3`)
-// for `[Right, Left, Right]` with `gap = 15`. The first command's raise is
-// reported with `Quiet::No` and reaches the reactor after the second command
-// has moved the selection on, reverting the selection so the third command
-// starts from the wrong window.
 #[test]
-#[ignore]
 fn raises_across_apps_with_time_between_end_on_the_last_one() {
     for directions in FOCUS_SEQUENCES {
         for gap in [1, 3, 7, 15, 40] {
