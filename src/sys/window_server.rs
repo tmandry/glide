@@ -4,7 +4,7 @@
 use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use accessibility::AXUIElement;
 use accessibility_sys::pid_t;
@@ -26,6 +26,8 @@ use tracing::warn;
 
 use super::geometry::CGRectDef;
 use super::screen::{self, CoordinateConverter, SpaceId};
+use crate::collections::HashMap;
+use crate::collections::hash_map::Entry;
 use crate::sys::app::ProcessSerialNumber;
 
 /// The window ID used by the window server.
@@ -185,12 +187,20 @@ fn make_info(
     win: CFRetained<CFDictionary<CFString, CFType>>,
     layer_filter: Option<i32>,
 ) -> Option<WindowServerInfo> {
-    let layer = get_num(&win, unsafe { kCGWindowLayer })?.try_into().ok()?;
+    parse_info(&win, layer_filter, screen::window_spaces)
+}
+
+fn parse_info(
+    win: &CFDictionary<CFString, CFType>,
+    layer_filter: Option<i32>,
+    spaces: impl FnOnce(WindowServerId) -> Vec<SpaceId>,
+) -> Option<WindowServerInfo> {
+    let layer = get_num(win, unsafe { kCGWindowLayer })?.try_into().ok()?;
     if !(layer_filter.is_none() || layer_filter == Some(layer)) {
         return None;
     }
-    let id = get_num(&win, unsafe { kCGWindowNumber })?;
-    let pid = get_num(&win, unsafe { kCGWindowOwnerPID })?;
+    let id = get_num(win, unsafe { kCGWindowNumber })?;
+    let pid = get_num(win, unsafe { kCGWindowOwnerPID })?;
     let frame_dict: CFRetained<CFDictionary> =
         win.get(unsafe { kCGWindowBounds })?.downcast().ok()?;
     let mut frame = CGRect {
@@ -207,8 +217,83 @@ fn make_info(
         pid: pid.try_into().ok()?,
         layer,
         frame,
-        spaces: screen::window_spaces(id),
+        spaces: spaces(id),
     })
+}
+
+/// Returns visible windows on any of `spaces`, in front-to-back order per space.
+///
+/// Queries each space via `SLSCopyWindowsWithOptionsAndTags` (including sticky
+/// windows shown on all spaces, excluding minimized, hidden, and ordered-out
+/// windows) and populates each window's `spaces` from the spaces that returned
+/// it.
+///
+/// Note: This relies on private APIs and might break.
+pub fn get_windows_for_spaces(spaces: &[SpaceId]) -> Vec<WindowServerInfo> {
+    let (ordered_ids, mut spaces_by_window) =
+        collect_window_ids_for_spaces(spaces, window_ids_for_space);
+    if ordered_ids.is_empty() {
+        return Vec::new();
+    }
+    get_windows_inner(&ordered_ids)
+        .iter()
+        .filter_map(|win| {
+            parse_info(&win, None, |id| spaces_by_window.remove(&id).unwrap_or_default())
+        })
+        .collect()
+}
+
+fn collect_window_ids_for_spaces(
+    spaces: &[SpaceId],
+    mut query_space: impl FnMut(SpaceId) -> Vec<WindowServerId>,
+) -> (Vec<WindowServerId>, HashMap<WindowServerId, Vec<SpaceId>>) {
+    let mut seen_spaces = Vec::with_capacity(spaces.len());
+    let mut ordered_ids = Vec::new();
+    let mut spaces_by_window: HashMap<WindowServerId, Vec<SpaceId>> = HashMap::default();
+    for &space in spaces {
+        if seen_spaces.contains(&space) {
+            continue;
+        }
+        seen_spaces.push(space);
+        for wsid in query_space(space) {
+            match spaces_by_window.entry(wsid) {
+                Entry::Occupied(mut entry) => entry.get_mut().push(space),
+                Entry::Vacant(entry) => {
+                    entry.insert(vec![space]);
+                    ordered_ids.push(wsid);
+                }
+            }
+        }
+    }
+    (ordered_ids, spaces_by_window)
+}
+
+fn window_ids_for_space(space: SpaceId) -> Vec<WindowServerId> {
+    // 0x2 includes sticky (all-spaces) windows while excluding minimized,
+    // hidden, and ordered-out windows.
+    const INCLUDE_STICKY: u32 = 0x2;
+    let spaces = CFArray::from_retained_objects(&[CFNumber::new_i64(space.as_u64() as i64)]);
+    let mut set_tags: u64 = 0;
+    let mut clear_tags: u64 = 0;
+    let Some(raw) = (unsafe {
+        SLSCopyWindowsWithOptionsAndTags(
+            SLSMainConnectionID(),
+            0,
+            spaces.as_opaque(),
+            INCLUDE_STICKY,
+            &mut set_tags,
+            &mut clear_tags,
+        )
+    }) else {
+        return Vec::new();
+    };
+    // SAFETY: SLSCopyWindowsWithOptionsAndTags returns an owned (+1) array of
+    // CFNumber window IDs.
+    let ids: CFRetained<CFArray<CFNumber>> =
+        unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(raw)) };
+    ids.iter()
+        .filter_map(|id| u32::try_from(id.as_i64()?).ok().map(WindowServerId))
+        .collect()
 }
 
 pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
@@ -225,14 +310,16 @@ pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
 fn get_windows_inner(
     ids: &[WindowServerId],
 ) -> CFRetained<CFArray<CFDictionary<CFString, CFType>>> {
-    // SAFETY: `ids` outlives this call, and `CGWindowListCreateDescriptionFromArray`
-    // reads it as an array of raw (non-retained) `CGWindowID` values, matching how
-    // the array is constructed here (no retain/release callbacks).
+    // `CGWindowListCreateDescriptionFromArray` reads the array as raw
+    // (non-retained) pointer-sized `CGWindowID` values.
+    let raw_ids: Vec<*const c_void> = ids.iter().map(|id| id.0 as usize as *const c_void).collect();
+    // SAFETY: `raw_ids` outlives `CFArray::new` (which copies the pointers),
+    // and null callbacks match the non-retained integer values.
     let array = unsafe {
         CFArray::new(
             None,
-            ids.as_ptr() as *mut *const c_void,
-            ids.len() as CFIndex,
+            raw_ids.as_ptr().cast_mut(),
+            raw_ids.len() as CFIndex,
             ptr::null(),
         )
     }
@@ -345,8 +432,17 @@ unsafe extern "C" {
     /// front process.
     fn SLPSGetKeyFocusProcess(psn: *mut ProcessSerialNumber, is_front: *mut u8) -> CGError;
 
-    // safe fn SLSMainConnectionID() -> SLSConnectionID;
+    safe fn SLSMainConnectionID() -> SLSConnectionID;
     safe fn SLSDefaultConnectionForThread() -> SLSConnectionID;
+
+    fn SLSCopyWindowsWithOptionsAndTags(
+        cid: SLSConnectionID,
+        owner: u32,
+        spaces: &CFArray,
+        options: u32,
+        set_tags: *mut u64,
+        clear_tags: *mut u64,
+    ) -> Option<NonNull<CFArray>>;
 
     safe fn SLSRegisterConnectionNotifyProc(
         cid: SLSConnectionID,
@@ -635,4 +731,38 @@ unsafe extern "C" {
         key: &CFString,
         value: &CFType,
     ) -> CGError;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_window_ids_deduplicates_sticky_windows_and_preserves_order() {
+        let s1 = SpaceId::new(1);
+        let s2 = SpaceId::new(2);
+        let w = WindowServerId::new;
+
+        let (ordered, spaces) = collect_window_ids_for_spaces(&[s1, s2, s1], |space| match space {
+            s if s == s1 => vec![w(10), w(20), w(30)],
+            s if s == s2 => vec![w(40), w(20), w(50)],
+            _ => vec![],
+        });
+
+        assert_eq!(ordered, vec![w(10), w(20), w(30), w(40), w(50)]);
+        assert_eq!(spaces[&w(10)], vec![s1]);
+        assert_eq!(spaces[&w(20)], vec![s1, s2]);
+        assert_eq!(spaces[&w(30)], vec![s1]);
+        assert_eq!(spaces[&w(40)], vec![s2]);
+        assert_eq!(spaces[&w(50)], vec![s2]);
+    }
+
+    #[test]
+    fn collect_window_ids_empty_spaces() {
+        let (ordered, spaces) = collect_window_ids_for_spaces(&[], |_| {
+            panic!("should not query when spaces is empty");
+        });
+        assert!(ordered.is_empty());
+        assert!(spaces.is_empty());
+    }
 }

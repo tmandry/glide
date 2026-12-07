@@ -23,6 +23,16 @@ use crate::sys::window_server::WindowServerId;
 #[repr(transparent)]
 pub struct SpaceId(NonZeroU64);
 
+impl SpaceId {
+    pub fn from_non_zero(id: NonZeroU64) -> SpaceId {
+        SpaceId(id)
+    }
+
+    pub fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+}
+
 #[cfg(test)]
 impl SpaceId {
     pub fn new(id: u64) -> SpaceId {
