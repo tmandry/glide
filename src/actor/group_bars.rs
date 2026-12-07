@@ -29,7 +29,9 @@ use crate::model::{ContainerKind, GroupBarInfo, NodeId};
 use crate::sys::app::{NSRunningApplicationExt, pid_t};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::window_server::WindowId;
-use crate::ui::group_bar::{GroupDisplayData, GroupIndicatorNSView, GroupKind, TabLabel};
+use crate::ui::group_bar::{
+    GroupDisplayData, GroupIndicatorNSView, GroupKind, SegmentClickCallback, TabLabel,
+};
 
 #[derive(Debug)]
 pub enum Event {
@@ -258,16 +260,32 @@ impl GroupBars {
                 self.mtm,
             );
             let windows = Rc::new(RefCell::new(Vec::new()));
-            let events_tx = self.events_tx.clone();
             let node_id = group.node_id;
-            view.set_click_callback(Rc::new({
+            // Sends `event` with the window of the clicked tab.
+            let tab_callback = |event: fn(WindowId) -> reactor::Event| -> SegmentClickCallback {
                 let windows = windows.clone();
-                move |segment_index| {
+                let events_tx = self.events_tx.clone();
+                Rc::new(move |segment_index| {
                     let Some(&wid) = windows.borrow().get(segment_index) else {
                         return;
                     };
-                    debug!(?node_id, segment_index, ?wid, "Group bar tab clicked");
-                    events_tx.send(reactor::Event::GroupBarTabClicked(wid));
+                    let event = event(wid);
+                    debug!(?node_id, segment_index, ?event, "Group bar tab clicked");
+                    events_tx.send(event);
+                })
+            };
+            view.set_click_callback(tab_callback(reactor::Event::GroupBarTabClicked));
+            view.set_close_callback(tab_callback(reactor::Event::GroupBarTabCloseClicked));
+            let events_tx = self.events_tx.clone();
+            view.set_move_callback(Rc::new({
+                let windows = windows.clone();
+                move |from, to| {
+                    let windows = windows.borrow();
+                    let (Some(&tab), Some(&onto)) = (windows.get(from), windows.get(to)) else {
+                        return;
+                    };
+                    debug!(?node_id, from, to, "Group bar tab moved");
+                    events_tx.send(reactor::Event::GroupBarTabMoved { space_id, tab, onto });
                 }
             }));
             let window = make_indicator_window(self.mtm);
@@ -277,6 +295,10 @@ impl GroupBars {
         });
         if let Some(frame) = self.coordinate_converter.convert_rect(group.indicator_frame) {
             indicator.window.setFrame_display(frame, false);
+        }
+        if *indicator.windows.borrow() != group.windows {
+            // The tab being dragged may have moved or gone.
+            indicator.view.cancel_drag();
         }
         indicator.view.update(GroupDisplayData {
             group_kind,
@@ -288,6 +310,11 @@ impl GroupBars {
         });
         *indicator.windows.borrow_mut() = group.windows;
         indicator.window.setIsVisible(group.is_visible);
+        if !group.is_visible {
+            // A hidden bar gets no mouseExited or mouseUp.
+            indicator.view.clear_hover();
+            indicator.view.cancel_drag();
+        }
         indicator.window.setLevel(if group.is_on_top {
             NSFloatingWindowLevel
         } else {

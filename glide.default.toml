@@ -240,15 +240,25 @@ status_icon.enable = true
 # by the group_bars background colors; colors with some transparency work best.
 group_bars.style = "solid"
 
-# Let the mouse act on group bars: clicking a tab focuses its window.
+# Let the mouse act on group bars: clicking a tab focuses its window, and
+# dragging a tab along the bar reorders its group.
 group_bars.mouse = false
 
-# Label each tab of a tabbed group with its window's title and app icon. Labels
-# need a thicker bar to be legible, e.g. group_bars.thickness = 24. Stacked
-# groups are not labeled.
+# Label each tab of a group with its window's title and app icon. Labels need a
+# thicker bar to be legible, e.g. group_bars.thickness = 24. On the vertical bar
+# of a stacked group, titles are rotated to read from top to bottom. With
+# group_bars.mouse on, hovering over a labeled tab shows a button to close its
+# window.
 group_bars.show_titles = false
 group_bars.show_icons = false
+# Title colors of the selected tab and the other tabs.
 group_bars.text_color = "#1A1A1A"
+group_bars.inactive_text_color = "#1A1A1AB3"
+# Highlight of an unselected tab under the mouse.
+group_bars.hover_color = "#FFFFFF14"
+# The close button's ✕ and the square behind it.
+group_bars.close_color = "#1A1A1ACC"
+group_bars.close_background_color = "#1A1A1A26"
 
 # Scroll layout settings.
 

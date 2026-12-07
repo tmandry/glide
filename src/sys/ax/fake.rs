@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use accessibility::{AXError, Error};
 use accessibility_sys::{
-    kAXFrontmostAttribute, kAXMainWindowAttribute, kAXPositionAttribute, kAXRaiseAction,
-    kAXRoleAttribute, kAXSizeAttribute, kAXSubroleAttribute, kAXTitleAttribute,
-    kAXWindowsAttribute,
+    kAXCloseButtonAttribute, kAXFrontmostAttribute, kAXMainWindowAttribute, kAXPositionAttribute,
+    kAXPressAction, kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXSubroleAttribute,
+    kAXTitleAttribute, kAXWindowsAttribute,
 };
 use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint, CGRect, CGSize};
 
@@ -40,6 +40,8 @@ pub enum ElementId {
     Application,
     /// A window with an id assigned by [`System`].
     Window(u32),
+    /// The close button of the window with this id.
+    CloseButton(u32),
 }
 
 /// The value of an attribute.
@@ -258,17 +260,23 @@ impl AXUIElementAttributes for AXUIElement {
 
 pub trait AXUIElementActions {
     fn raise(&self) -> Result<(), Error>;
+    fn press(&self) -> Result<(), Error>;
 }
 
 impl AXUIElementActions for AXUIElement {
     fn raise(&self) -> Result<(), Error> {
         self.perform_action(kAXRaiseAction)
     }
+
+    fn press(&self) -> Result<(), Error> {
+        self.perform_action(kAXPressAction)
+    }
 }
 
 pub trait AXUIElementExt {
     fn enhanced_user_interface(&self) -> Result<bool, Error>;
     fn set_enhanced_user_interface(&self, enabled: bool) -> Result<(), Error>;
+    fn close_button(&self) -> Result<Element, Error>;
 }
 
 impl AXUIElementExt for AXUIElement {
@@ -278,6 +286,13 @@ impl AXUIElementExt for AXUIElement {
 
     fn set_enhanced_user_interface(&self, enabled: bool) -> Result<(), Error> {
         self.set_attribute(ENHANCED_USER_INTERFACE_ATTRIBUTE, Value::Bool(enabled))
+    }
+
+    fn close_button(&self) -> Result<Element, Error> {
+        match self.attribute(kAXCloseButtonAttribute)? {
+            Value::Element(id) => Ok(Self::new(self.pid, id)),
+            value => wrong_type(kAXCloseButtonAttribute, Some(value)),
+        }
     }
 }
 
