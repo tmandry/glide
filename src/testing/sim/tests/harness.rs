@@ -1,6 +1,7 @@
 // Copyright The Glide Authors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
 use objc2_core_foundation::CGRect;
@@ -11,6 +12,10 @@ use crate::testing::sim::{Schedule, Sim};
 /// A simulation that checks Glide's invariants whenever it settles.
 pub(super) struct Harness {
     pub(super) sim: Sim,
+    /// Titles of windows whose app may adjust the frame Glide writes.
+    pub(super) frame_mismatch_allowed: BTreeSet<String>,
+    /// Titles of windows Glide is expected to leave floating.
+    pub(super) floating: BTreeSet<String>,
     /// How many inputs the user had given when the system last settled.
     inputs_at_settle: usize,
     /// A focus command that was the first input since the system last settled.
@@ -28,6 +33,8 @@ impl Harness {
     pub(super) fn new(schedule: Schedule, screen: CGRect, desktops: usize) -> Harness {
         Harness {
             sim: Sim::new(schedule, screen, desktops),
+            frame_mismatch_allowed: BTreeSet::new(),
+            floating: BTreeSet::new(),
             inputs_at_settle: 0,
             focus_command: None,
         }
@@ -58,6 +65,18 @@ impl Harness {
             inputs: self.sim.inputs(),
             selection_from: self.sim.selection_history().len(),
         });
+    }
+
+    /// Record that `title` is expected to float, excluding it from the tiled
+    /// window invariants in `check_invariants`.
+    pub(super) fn expect_floating(&mut self, title: &str) {
+        self.floating.insert(title.to_owned());
+    }
+
+    /// Exempt `title` from the screen-bounds, overlap, and coverage invariants,
+    /// and raise its write-count bound to allow frame retries.
+    pub(super) fn allow_frame_mismatch(&mut self, title: &str) {
+        self.frame_mismatch_allowed.insert(title.to_owned());
     }
 }
 

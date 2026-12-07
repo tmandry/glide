@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use objc2_core_foundation::CGRect;
 
 use super::Harness;
+use crate::actor::app::SET_WINDOW_FRAME_RETRIES;
+use crate::actor::reactor::MAX_FRAME_ATTEMPTS;
 use crate::sys::geometry::CGRectExt;
 use crate::testing::sim::Action;
 
@@ -59,7 +61,16 @@ impl Harness {
                 *writes.entry(title).or_default() += 1;
             }
         }
-        if let Some((title, n)) = writes.iter().find(|&(_, &n)| n > MAX_WRITES_PER_WINDOW) {
+        // Reactor retries up to `MAX_FRAME_ATTEMPTS` times and each attempt
+        // writes position and size up to `SET_WINDOW_FRAME_RETRIES` times.
+        let max_writes = |title: &str| {
+            if self.frame_mismatch_allowed.contains(title) {
+                MAX_FRAME_ATTEMPTS as usize * SET_WINDOW_FRAME_RETRIES * 2
+            } else {
+                MAX_WRITES_PER_WINDOW
+            }
+        };
+        if let Some((title, n)) = writes.iter().find(|&(&title, &n)| n > max_writes(title)) {
             fail(format!("Glide wrote to {title} {n} times"));
         }
 
@@ -74,6 +85,7 @@ impl Harness {
             .windows_on_screen()
             .iter()
             .map(|w| (mac.title(w.id).unwrap().to_owned(), w.frame))
+            .filter(|(title, _)| !self.floating.contains(title))
             .collect();
         let tiled = self.tiled(window_server.current_desktop_number());
         let mut shown: Vec<&String> = on_screen.keys().collect();
@@ -91,12 +103,15 @@ impl Harness {
             ));
         }
 
+        // A window that adjusts its own frame may extend off screen, overlap
+        // neighbors, or leave a gap.
+        let allowed = |title: &str| self.frame_mismatch_allowed.contains(title);
         for (i, (a, frame)) in on_screen.iter().enumerate() {
-            if !screen.contains_rect(frame) {
+            if !allowed(a) && !screen.contains_rect(frame) {
                 fail(format!("{a} is partly off screen at {frame:?}"));
             }
             for (b, other) in on_screen.iter().skip(i + 1) {
-                if frame.overlaps(other) {
+                if !allowed(a) && !allowed(b) && frame.overlaps(other) {
                     fail(format!("{a} and {b} overlap"));
                 }
             }
@@ -105,7 +120,10 @@ impl Harness {
         // beside each window.
         let covered: f64 = on_screen.values().map(CGRectExt::area).sum();
         let rounding = on_screen.len() as f64 * (screen.size.width + screen.size.height);
-        if !on_screen.is_empty() && covered < screen.area() - rounding {
+        if on_screen.keys().all(|title| !allowed(title))
+            && !on_screen.is_empty()
+            && covered < screen.area() - rounding
+        {
             fail("the tiled windows leave part of the screen empty".to_owned());
         }
     }
