@@ -30,14 +30,16 @@ use crate::actor::layout::LayoutManager;
 use crate::actor::raise::{self, RaiseManager};
 use crate::actor::reactor::{self, Reactor};
 use crate::actor::space_manager::{self, SpaceManager};
-use crate::actor::window_server::{self, WindowServer, mock_window_server};
+use crate::actor::window_server::{
+    self, MockWindowServer, WindowServer, install_mock_window_server,
+};
 use crate::actor::wm_controller::{self, StartupToken};
 use crate::actor::{self, app, group_bars, mouse, status};
 use crate::config::Config;
 use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::ax::fake;
 use crate::sys::screen::{CoordinateConverter, ScreenId, SpaceId};
-use crate::sys::window_server::{WindowId, WindowsOnScreen};
+use crate::sys::window_server::{WindowId, WindowServerId, WindowServerInfo, WindowsOnScreen};
 
 /// One of Glide's actors. Each handles its messages on its own event loop.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -268,15 +270,7 @@ impl Glide {
             (Actor::WindowServer, Message::WindowServer(event)) => {
                 // The actor queries the window server while it handles the
                 // event.
-                {
-                    let mac = mac.borrow();
-                    let window_server = mac.window_server();
-                    mock_window_server(
-                        window_server.windows_on_screen(),
-                        window_server.all_windows(),
-                        vec![Some(window_server.current_desktop())],
-                    );
-                }
+                let _guard = install_mock_window_server(Rc::new(SimWindowServer(Rc::clone(mac))));
                 self.window_server.on_event(event);
             }
             (Actor::App(pid), Message::Start { startup }) => self.start_app(pid, startup, mac),
@@ -426,5 +420,21 @@ impl Glide {
 
     pub fn selected_window(&mut self, space: SpaceId) -> Option<WindowId> {
         self.reactor.selected_window(space)
+    }
+}
+
+struct SimWindowServer(Rc<RefCell<Mac>>);
+
+impl MockWindowServer for SimWindowServer {
+    fn screen_spaces(&self) -> Vec<Option<SpaceId>> {
+        vec![Some(self.0.borrow().window_server().current_desktop())]
+    }
+
+    fn windows_for_spaces(&self, spaces: &[SpaceId]) -> Vec<WindowServerInfo> {
+        self.0.borrow().window_server().windows_on_spaces(spaces)
+    }
+
+    fn window(&self, wsid: WindowServerId) -> Option<WindowServerInfo> {
+        self.0.borrow().window_server().info(wsid)
     }
 }
