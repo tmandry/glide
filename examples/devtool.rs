@@ -112,6 +112,9 @@ enum WindowServer {
         /// Whether to show the raw window dictionaries. Implies --all.
         #[arg(short, long)]
         raw: bool,
+        /// Query windows for specific space IDs via SLSCopyWindowsWithOptionsAndTags.
+        #[arg(long, value_delimiter = ',')]
+        spaces: Vec<u64>,
     },
     #[command()]
     Get { id: u32 },
@@ -272,8 +275,21 @@ async fn main() -> anyhow::Result<()> {
         Command::App(App::Run { pid_or_bundle }) => {
             run_app_actor(pid_or_bundle).await?;
         }
-        Command::WindowServer(WindowServer::List { all, raw }) => {
-            if raw {
+        Command::WindowServer(WindowServer::List { all, raw, spaces }) => {
+            if !spaces.is_empty() {
+                let space_ids: Vec<_> = spaces
+                    .into_iter()
+                    .map(|id| {
+                        let nz = std::num::NonZeroU64::new(id).expect("space id must be non-zero");
+                        screen::SpaceId::from_non_zero(nz)
+                    })
+                    .collect();
+                for window in window_server::get_windows_for_spaces(&space_ids) {
+                    if all || window.layer == 0 {
+                        println!("{window:?}");
+                    }
+                }
+            } else if raw {
                 for window in window_server::get_visible_windows_raw().iter() {
                     println!("{window:?}");
                 }

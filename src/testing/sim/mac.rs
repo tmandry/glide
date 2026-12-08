@@ -447,11 +447,16 @@ impl WindowServer {
         })
     }
 
-    /// Every window on any desktop, including ones not on screen yet.
-    pub fn all_windows(&self) -> Vec<WindowServerInfo> {
-        let ordered = self.order.iter().copied();
-        let unordered = self.windows.keys().copied().filter(|w| !self.order.contains(w));
-        ordered.chain(unordered).filter_map(|w| self.info(w)).collect()
+    /// The visible (non-minimized) windows on any of `spaces`, front to back.
+    pub fn windows_on_spaces(&self, spaces: &[SpaceId]) -> Vec<WindowServerInfo> {
+        self.order
+            .iter()
+            .filter(|w| {
+                let win = &self.windows[w];
+                win.desktop.is_some_and(|d| spaces.contains(&d)) && !win.minimized
+            })
+            .filter_map(|&w| self.info(w))
+            .collect()
     }
 
     /// The windows on the desktop being shown, front to back.
@@ -460,12 +465,7 @@ impl WindowServer {
     /// windows from every desktop here. The model doesn't, because the window
     /// server doesn't know Mission Control is open; only the Dock does.
     pub fn windows_on_screen(&self) -> Vec<WindowServerInfo> {
-        let desktop = Some(self.current_desktop());
-        self.order
-            .iter()
-            .filter(|w| self.windows[w].desktop == desktop && !self.windows[w].minimized)
-            .filter_map(|&w| self.info(w))
-            .collect()
+        self.windows_on_spaces(&[self.current_desktop()])
     }
 }
 

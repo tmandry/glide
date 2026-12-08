@@ -26,13 +26,13 @@ use tracing::Span;
 
 use super::FocusReport;
 use super::mac::{self, Mac, Notification, WorkspaceNotification};
+use super::ws_thread::{Call as WsCall, Event as WsEvent, Reply as WsReply, WsThread};
 use crate::actor::layout::LayoutManager;
 use crate::actor::raise::{self, RaiseManager};
 use crate::actor::reactor::{self, Reactor};
 use crate::actor::space_manager::{self, SpaceManager};
-use crate::actor::window_server::{self, WindowServer, mock_window_server};
 use crate::actor::wm_controller::{self, StartupToken};
-use crate::actor::{self, app, group_bars, mouse, status};
+use crate::actor::{self, app, group_bars, mouse, status, window_server};
 use crate::config::Config;
 use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::ax::fake;
@@ -88,7 +88,8 @@ pub struct Glide {
     reactor: Reactor,
     raise_manager: RaiseManager,
     space_manager: SpaceManager,
-    window_server: WindowServer,
+    window_server: WsThread,
+    ws_call: Option<WsCall>,
 
     reactor_tx: reactor::Sender,
     reactor_rx: reactor::Receiver,
@@ -150,13 +151,14 @@ impl Glide {
             mouse_tx,
             None,
         );
-        let window_server = WindowServer::new(sm_tx.clone(), wm_tx, skylight_tx);
+        let window_server = WsThread::spawn(sm_tx.clone(), wm_tx, skylight_tx);
 
         Glide {
             reactor,
             raise_manager: RaiseManager::new(),
             space_manager,
             window_server,
+            ws_call: None,
             reactor_tx,
             reactor_rx,
             raise_rx,
@@ -225,16 +227,14 @@ impl Glide {
 
     /// Have `actor` process one `message` from the simulator.
     ///
-    /// Most actors always receive `Some`. App actors are async tasks whose
-    /// wakers can fire without a simulator message, such as when the reactor
-    /// sends a request on the actor's channel or another app actor drops the
-    /// raise lock. Pass `None` to poll a woken app actor's task once, or to
-    /// have the raise manager time out its active sequence once its timer has
-    /// fired.
+    /// Most actors always receive `Some`. Pass `None` to poll a woken app
+    /// actor's task once, deliver a reply to a window server query, or have the
+    /// raise manager time out its active sequence once its timer has fired.
     pub fn deliver(&mut self, actor: Actor, message: Option<Message>, mac: &Rc<RefCell<Mac>>) {
         let _system = fake::install(Rc::new(mac::System(Rc::clone(mac))));
         let message = match (actor, message) {
             (Actor::App(pid), None) => return self.poll_app(pid),
+            (Actor::WindowServer, None) => return self.reply_window_server(mac),
             (Actor::RaiseManager, None) => return self.time_out_raise(),
             (_, Some(message)) => message,
             (actor, None) => unreachable!("{actor:?} has no message"),
@@ -266,18 +266,11 @@ impl Glide {
                 self.space_manager.on_event(event)
             }
             (Actor::WindowServer, Message::WindowServer(event)) => {
-                // The actor queries the window server while it handles the
-                // event.
-                {
-                    let mac = mac.borrow();
-                    let window_server = mac.window_server();
-                    mock_window_server(
-                        window_server.windows_on_screen(),
-                        window_server.all_windows(),
-                        vec![Some(window_server.current_desktop())],
-                    );
+                let ws_event = self.window_server.handle(event);
+                self.on_ws_event(ws_event);
+                if self.ws_call.is_some() {
+                    self.reply_window_server(mac);
                 }
-                self.window_server.on_event(event);
             }
             (Actor::App(pid), Message::Start { startup }) => self.start_app(pid, startup, mac),
             (
@@ -422,6 +415,38 @@ impl Glide {
 
     pub fn reported_focus(&self) -> &[FocusReport] {
         &self.reported_focus
+    }
+
+    /// Whether the window server actor is waiting on a query to macOS's window
+    /// server.
+    pub fn window_server_is_calling(&self) -> bool {
+        self.ws_call.is_some()
+    }
+
+    fn on_ws_event(&mut self, event: WsEvent) {
+        self.ws_call = match event {
+            WsEvent::Call(call) => Some(call),
+            WsEvent::Done => None,
+        };
+    }
+
+    fn reply_window_server(&mut self, mac: &Rc<RefCell<Mac>>) {
+        let Some(call) = self.ws_call.take() else {
+            return;
+        };
+        let reply = {
+            let mac = mac.borrow();
+            let ws = mac.window_server();
+            match call {
+                WsCall::ScreenSpaces => WsReply::ScreenSpaces(vec![Some(ws.current_desktop())]),
+                WsCall::WindowsForSpaces(spaces) => {
+                    WsReply::WindowsForSpaces(ws.windows_on_spaces(&spaces))
+                }
+                WsCall::Window(wsid) => WsReply::Window(ws.info(wsid)),
+            }
+        };
+        let event = self.window_server.reply(reply);
+        self.on_ws_event(event);
     }
 
     pub fn selected_window(&mut self, space: SpaceId) -> Option<WindowId> {

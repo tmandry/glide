@@ -148,6 +148,59 @@ fn leaving_mission_control_onto_another_desktop() {
     });
 }
 
+#[test]
+fn leaving_mission_control_onto_another_desktop_preserves_old_layout() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, .. } = TwoDesktops::new(schedule);
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        assert_eq!(sim.key_window().as_deref(), Some("A2"), "{schedule:?}");
+        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+
+        sim.open_mission_control();
+        sim.run();
+        sim.switch_desktop(2);
+        sim.close_mission_control();
+        sim.run();
+        assert_eq!(sim.current_desktop(), 2, "{schedule:?}");
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+
+        sim.switch_desktop(1);
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+    });
+}
+
+#[test]
+fn leaving_mission_control_onto_empty_desktop_preserves_old_layout() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 2);
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.open_window(a, "A2");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+        sim.clear_actions();
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        assert_eq!(sim.key_window().as_deref(), Some("A2"), "{schedule:?}");
+        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+
+        sim.open_mission_control();
+        sim.run();
+        sim.switch_desktop(2);
+        sim.close_mission_control();
+        sim.run();
+        assert_eq!(sim.current_desktop(), 2, "{schedule:?}");
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+
+        sim.switch_desktop(1);
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        sim.scene().assert("A1").left_of("A2").same_size_as("A2");
+    });
+}
+
 /// Mission Control shows desktop 2 and app B opens B3 there. Mission Control
 /// is then closed onto desktop 1.
 fn window_created_in_mission_control(schedule: Schedule) {
