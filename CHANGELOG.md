@@ -1,5 +1,91 @@
 # Changelog
 
+## [0.2.19](https://github.com/tmandry/glide/compare/v0.2.18...v0.2.19) (2026-12-09)
+
+This release adds left/right modifier key bindings, a menu bar warning when
+macOS Secure Input pauses your shortcuts, and experimental interactive group
+bars with window titles, app icons, and Liquid Glass styling. It also improves
+reliability around Mission Control, focus-follows-mouse, group bar visibility,
+and log rotation.
+
+### Features
+
+* Bind hotkeys to only the left or right modifier key by adding `Left` or
+  `Right` (for example, `"AltLeft + H"` or `"CmdRight + J"`), leaving the other
+  side free for typing characters such as accented letters. See the
+  [configuration reference](https://glidewm.org/reference/config#key-naming-conventions)
+  for key names ([#313](https://github.com/tmandry/glide/pull/313)).
+* Show a warning badge on the Glide menu bar icon and a "Shortcuts Paused by
+  Secure Input…" menu item whenever macOS Secure Input blocks hotkeys, with an
+  alert naming the app that likely enabled it and how to turn it off
+  ([#314](https://github.com/tmandry/glide/pull/314)).
+* Configure space between group bars and their windows with `gap` (default `0`)
+  and adjust rounded corners with `corner_radius` (default `4`) under
+  `[settings.group_bars]` ([#282](https://github.com/tmandry/glide/pull/282)).
+* **Experimental:** Draw group bars with macOS Liquid Glass (or a translucent
+  blur before macOS 26) by setting `style = "glass"` under
+  `[settings.experimental.group_bars]`
+  ([#282](https://github.com/tmandry/glide/pull/282)).
+* **Experimental:** Click a group bar tab to focus its window, drag tabs along
+  horizontal or vertical bars to reorder them, and click the hover close button
+  on labeled tabs by setting `mouse = true` under
+  `[settings.experimental.group_bars]`
+  ([#283](https://github.com/tmandry/glide/pull/283),
+  [#284](https://github.com/tmandry/glide/pull/284)).
+* **Experimental:** Display window titles and app icons in tabbed and stacked
+  group bars with `show_titles = true` and `show_icons = true` under
+  `[settings.experimental.group_bars]` (best paired with a thicker bar such as
+  `group_bars.thickness = 24`). Customize label, hover, and close-button colors
+  in the same section ([#289](https://github.com/tmandry/glide/pull/289),
+  [#284](https://github.com/tmandry/glide/pull/284)).
+
+### Bug Fixes
+
+* Stop switching Spaces after dragging the focused window to another Space in
+  Mission Control, and avoid tiling windows opened during Mission Control onto
+  the wrong Space ([#309](https://github.com/tmandry/glide/pull/309),
+  [#291](https://github.com/tmandry/glide/issues/291)).
+* Preserve a Space's layout and window order when exiting Mission Control onto
+  another Space ([#333](https://github.com/tmandry/glide/pull/333)).
+* Keep group bars hidden when a fullscreen window is active, and show them
+  properly after switching Spaces or when a fullscreen window is in an
+  unselected tab ([#334](https://github.com/tmandry/glide/pull/334)).
+* Manage apps that launch or relaunch while the screen is locked
+  ([#312](https://github.com/tmandry/glide/pull/312)).
+* Detect and tile windows created while their app is inactive once they are
+  activated or focused, instead of leaving them unmanaged until a Space switch
+  or Mission Control refresh ([#332](https://github.com/tmandry/glide/pull/332)).
+* Accept `Cmd` and `Command` as modifier names in key bindings, match
+  overridden or disabled default bindings regardless of modifier spelling (such
+  as `Option` and `Alt`), and report duplicate bindings as a configuration
+  error ([#313](https://github.com/tmandry/glide/pull/313)).
+* Stop held keyboard shortcuts from sending repeated keystrokes to the focused
+  app ([#313](https://github.com/tmandry/glide/pull/313)).
+* Prevent focus-follows-mouse, scrolling, and keyboard shortcuts from stopping
+  until a restart when macOS disables Glide's input tap after a timeout
+  ([#288](https://github.com/tmandry/glide/pull/288),
+  [#313](https://github.com/tmandry/glide/pull/313)).
+* Keep the pointer on the moved window or container after `move_node` when
+  `mouse_follows_focus` is enabled, and ignore focus-follows-mouse over windows
+  while they are still animating
+  ([#272](https://github.com/tmandry/glide/pull/272)).
+* Remove the redundant outer container when closing a window leaves a single
+  container or group at the top level of a Space
+  ([#259](https://github.com/tmandry/glide/pull/259)).
+* In the experimental scroll layout, fix mouse edge resizing applying changes
+  twice and scroll the viewport to keep a resized column in view after dragging
+  finishes ([#279](https://github.com/tmandry/glide/pull/279)).
+
+### Improvements
+
+* Write server logs to `~/Library/Logs/Glide/glide.<date>.log` with daily
+  rotation keeping the last 3 files, and include timestamped panic reports in
+  the same log instead of separate unbounded files in `/tmp`
+  ([#285](https://github.com/tmandry/glide/pull/285)).
+* Show Glide's parachute icon in alert dialogs when running outside the app
+  bundle, such as builds from Cargo or Nix
+  ([3ecdb8f](https://github.com/tmandry/glide/commit/3ecdb8fc0d843582d71520f5be597568d43c2ec1)).
+
 ## [0.2.18](https://github.com/tmandry/glide/compare/v0.2.17...v0.2.18) (2026-11-04)
 
 This release improves reliability when using Mission Control, moving windows
