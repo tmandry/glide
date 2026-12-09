@@ -309,22 +309,23 @@ impl GroupBars {
             tabs,
         });
         *indicator.windows.borrow_mut() = group.windows;
-        indicator.window.setIsVisible(group.is_visible);
-        if !group.is_visible {
+        if group.is_visible {
+            indicator.window.setLevel(if group.is_on_top {
+                NSFloatingWindowLevel
+            } else {
+                NSNormalWindowLevel
+            });
+            if self.active_spaces.contains(&Some(space_id)) {
+                // TODO: There's a risk that we're no longer on the space we think
+                // we're on and this will cause the indicator to be assigned to the
+                // wrong space (potentially multiple spaces because it is floating).
+                indicator.window.makeKeyAndOrderFront(None);
+            }
+        } else {
+            indicator.window.orderOut(None);
             // A hidden bar gets no mouseExited or mouseUp.
             indicator.view.clear_hover();
             indicator.view.cancel_drag();
-        }
-        indicator.window.setLevel(if group.is_on_top {
-            NSFloatingWindowLevel
-        } else {
-            NSNormalWindowLevel
-        });
-        if group.is_visible && self.active_spaces.contains(&Some(space_id)) {
-            // TODO: There's a risk that we're no longer on the space we think
-            // we're on and this will cause the indicator to be assigned to the
-            // wrong space (potentially multiple spaces because it is floating).
-            indicator.window.makeKeyAndOrderFront(None);
         }
     }
 }
