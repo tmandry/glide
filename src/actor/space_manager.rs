@@ -167,11 +167,13 @@ impl SpaceManager {
             }
             Event::SpaceChanged(spaces, on_screen) => {
                 self.handle_space_changed(&spaces);
+                let active_spaces = self.active_spaces();
                 self.reactor_tx.send(reactor::Event::SpaceChanged(
-                    self.active_spaces(),
+                    active_spaces.clone(),
                     on_screen,
                     ExposeActive(self.expose_active),
                 ));
+                self.group_indicators_tx.send(group_bars::Event::SpaceChanged(active_spaces));
                 self.status_tx.send(status::Event::SpaceChanged(spaces));
                 self.send_space_enabled_status();
             }
@@ -406,7 +408,6 @@ mod tests {
         ws_rx: window_server::Receiver,
         wm_rx: mpsc::UnboundedReceiver<(Span, WmEvent)>,
         status_rx: status::Receiver,
-        #[expect(dead_code)]
         group_bars_rx: group_bars::Receiver,
         #[expect(dead_code)]
         mouse_rx: mouse::Receiver,
@@ -858,6 +859,25 @@ mod tests {
         assert!(
             wm_events.iter().any(|e| matches!(e, WmEvent::HotkeysActive(false))),
             "Expected HotkeysActive(false), got {wm_events:?}"
+        );
+    }
+
+    #[test]
+    fn space_change_notifies_group_bars_with_active_spaces() {
+        let mut h = TestHarness::new();
+        h.setup_space(screen(1), space(10));
+        h.on_event(Event::ToggleFocusedSpace);
+        h.drain_all();
+        drain(&mut h.group_bars_rx);
+
+        h.send_space_changed(vec![Some(space(10)), Some(space(20))]);
+        let events = drain(&mut h.group_bars_rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [group_bars::Event::SpaceChanged(spaces)] if spaces == &[Some(space(10)), None]
+            ),
+            "Expected SpaceChanged with active spaces, got {events:?}"
         );
     }
 }
