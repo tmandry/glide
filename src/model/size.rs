@@ -378,10 +378,7 @@ impl Size {
     ) -> (Vec<(WindowId, CGRect)>, Vec<GroupBarInfo>) {
         let mut sizes = vec![];
         let mut groups = vec![];
-        let fullscreen_nodes = &root
-            .traverse_postorder(map)
-            .filter(|&node| self.info.get(node).map(|i| i.is_fullscreen).unwrap_or(false))
-            .collect::<Vec<_>>();
+        let fullscreen_nodes = &self.visible_fullscreen_nodes(map, selection, root);
         Visitor {
             map,
             size: self,
@@ -398,6 +395,30 @@ impl Size {
         }
         .visit(root, screen);
         (sizes, groups)
+    }
+
+    fn visible_fullscreen_nodes(
+        &self,
+        map: &NodeMap,
+        selection: &Selection,
+        root: NodeId,
+    ) -> Vec<NodeId> {
+        let mut fullscreen_nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            // Exclude `root` since it already spans the full screen.
+            if node != root && self.info.get(node).is_some_and(|i| i.is_fullscreen) {
+                fullscreen_nodes.push(node);
+            }
+            // Only descend into the selected child of a group so fullscreen
+            // windows in unselected tabs don't hide visible group bars.
+            if self.info.get(node).is_some_and(|i| i.kind.is_group()) {
+                stack.extend(selection.last_selection(map, node));
+            } else {
+                stack.extend(node.children(map));
+            }
+        }
+        fullscreen_nodes
     }
 }
 
@@ -419,11 +440,8 @@ struct Visitor<'a, 'out> {
 
 impl<'a, 'out> Visitor<'a, 'out> {
     fn visit(mut self, root: NodeId, rect: CGRect) -> Option<CGRect> {
-        // Usually this should be false, except in the uncommon case where root
-        // is fullscreen.
-        let parent_visible = self.fullscreen_nodes.contains(&root);
         let rect = rect.inset(self.config.settings.outer_gap);
-        self.visit_node(root, rect, true, parent_visible, true);
+        self.visit_node(root, rect, true, false, true);
         self.target_rect
     }
 
@@ -446,10 +464,11 @@ impl<'a, 'out> Visitor<'a, 'out> {
         node: NodeId,
         rect: CGRect,
         is_in_visibility_path: bool,
-        is_parent_visible: bool,
+        in_fullscreen: bool,
         is_selected: bool,
     ) {
         let info = &self.size.info[node];
+        let in_fullscreen = in_fullscreen || self.fullscreen_nodes.contains(&node);
         let rect = if info.is_fullscreen {
             self.screen.inset(self.config.settings.outer_gap)
         } else {
@@ -475,13 +494,16 @@ impl<'a, 'out> Visitor<'a, 'out> {
                 let (group_frame, indicator_frame) =
                     size_with_group_indicator(rect, info.kind, &self.config.settings.group_bars);
 
-                // Slightly janky visibility computation: If a node is fullscreen
-                // only its descendants can be considered visible. If multiple
-                // nodes are fullscreen we don't attempt to handle it well.
+                let has_fullscreen_descendant = self
+                    .fullscreen_nodes
+                    .iter()
+                    .any(|&fs| fs != node && fs.ancestors(self.map).any(|a| a == node));
+                // If a node is fullscreen only its descendants can be visible,
+                // and a group is obscured if any of its own descendants is
+                // fullscreen.
                 let is_visible = is_in_visibility_path
-                    && (is_parent_visible
-                        || self.fullscreen_nodes.is_empty()
-                        || self.fullscreen_nodes.contains(&node));
+                    && !has_fullscreen_descendant
+                    && (self.fullscreen_nodes.is_empty() || in_fullscreen);
 
                 let selected_child = self.selection.last_selection(self.map, node);
                 let mut selected_index = 0;
@@ -501,7 +523,7 @@ impl<'a, 'out> Visitor<'a, 'out> {
                         child,
                         group_frame,
                         is_in_visibility_path && selected,
-                        is_visible,
+                        in_fullscreen,
                         is_selected && selected,
                     );
                 }
@@ -576,7 +598,7 @@ impl<'a, 'out> Visitor<'a, 'out> {
                         child,
                         rect,
                         is_in_visibility_path,
-                        is_parent_visible,
+                        in_fullscreen,
                         is_selected && local_selection == Some(child),
                     );
                     x = rect.max().x + inner_gap;
@@ -618,7 +640,7 @@ impl<'a, 'out> Visitor<'a, 'out> {
                         child,
                         rect,
                         is_in_visibility_path,
-                        is_parent_visible,
+                        in_fullscreen,
                         is_selected && local_selection == Some(child),
                     );
                     y = rect.max().y + inner_gap;
@@ -867,6 +889,35 @@ mod tests {
         // If the root is fullscreen for some reason, it behaves as normal.
         tree.set_fullscreen(inner_stack1, false);
         tree.set_fullscreen(root, true);
+        let (_frames, groups) = tree.calculate_layout_and_groups(layout, screen, &config);
+        let outer = groups.iter().find(|g| g.container_kind == ContainerKind::Tabbed).unwrap();
+        let inner = groups.iter().find(|g| g.container_kind == ContainerKind::Stacked).unwrap();
+        assert_eq!(outer.is_visible, true);
+        assert_eq!(inner.is_visible, true);
+
+        // If both the root and a descendant window are fullscreen, no indicators
+        // should be visible.
+        tree.set_fullscreen(inner_stack1, true);
+        let (_frames, groups) = tree.calculate_layout_and_groups(layout, screen, &config);
+        let outer = groups.iter().find(|g| g.container_kind == ContainerKind::Tabbed).unwrap();
+        let inner = groups.iter().find(|g| g.container_kind == ContainerKind::Stacked).unwrap();
+        assert_eq!(outer.is_visible, false);
+        assert_eq!(inner.is_visible, false);
+
+        // If both a group and a window inside it are fullscreen, no indicators
+        // should be visible.
+        tree.set_fullscreen(root, false);
+        tree.set_fullscreen(outer_group, true);
+        let (_frames, groups) = tree.calculate_layout_and_groups(layout, screen, &config);
+        let outer = groups.iter().find(|g| g.container_kind == ContainerKind::Tabbed).unwrap();
+        let inner = groups.iter().find(|g| g.container_kind == ContainerKind::Stacked).unwrap();
+        assert_eq!(outer.is_visible, false);
+        assert_eq!(inner.is_visible, false);
+
+        // If a fullscreen window is in an unselected tab, it should not hide
+        // visible group bars.
+        tree.set_fullscreen(outer_group, false);
+        tree.select(_inner_stack2);
         let (_frames, groups) = tree.calculate_layout_and_groups(layout, screen, &config);
         let outer = groups.iter().find(|g| g.container_kind == ContainerKind::Tabbed).unwrap();
         let inner = groups.iter().find(|g| g.container_kind == ContainerKind::Stacked).unwrap();

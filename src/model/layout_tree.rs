@@ -1188,6 +1188,7 @@ impl Components {
         }
         let root_was_selected = tree.data.selection.current_selection(parent) == parent;
         tree.data.size.assume_orientation_of(node, parent);
+        tree.data.size.set_fullscreen(node, false);
         *tree.data.layout_roots[layout] = parent.replace_root_with_only_child(tree);
         if root_was_selected {
             tree.data.selection.select(&tree.map, node);
