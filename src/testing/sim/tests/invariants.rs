@@ -36,13 +36,20 @@ impl Harness {
             panic!("{what}\n{}", self.scene().draw());
         };
 
-        // A focus command with no other input around it moves the selection
-        // at most once, to the window it focuses.
+        // A focus command with no other input around it moves the selection at
+        // most once, or back to the previously focused window if the raise
+        // fails.
         if let Some(command) = &self.focus_command
             && self.inputs() == command.inputs
         {
-            let moved_to = &self.selection_history()[command.selection_from..];
-            if moved_to.len() > 1 {
+            let from = command.selection_from;
+            let history = self.selection_history();
+            let moved_to = &history[from..];
+            let moved_back = moved_to.len() == 2
+                && from > 0
+                && moved_to[1] == history[from - 1]
+                && mac.key_window() == Some(moved_to[1].as_str());
+            if moved_to.len() > 1 && !moved_back {
                 fail(format!("one focus command moved the selection to {moved_to:?}"));
             }
         }
