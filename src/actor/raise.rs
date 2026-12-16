@@ -127,6 +127,12 @@ impl RaiseManager {
         }
     }
 
+    /// Send raise warps to `tx`.
+    #[cfg(test)]
+    pub(crate) fn set_mouse_sender(&mut self, tx: mouse::Sender) {
+        self.mouse_tx = Some(tx);
+    }
+
     /// How long until the active sequence times out, or `Duration::MAX` if
     /// there is none to time out.
     pub(crate) fn time_to_timeout(&self) -> Duration {

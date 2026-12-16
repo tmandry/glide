@@ -26,18 +26,20 @@ use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect};
 
 use self::glide::{Actor, Glide};
 pub use self::mac::{Action, WindowTraits};
 use self::mac::{Mac, MissionControl, Notification};
 pub use crate::actor::app::Quiet;
 use crate::actor::layout::LayoutCommand;
-use crate::actor::reactor;
+use crate::actor::{mouse, reactor, space_manager};
+use crate::config::Config;
 use crate::sys::app::pid_t;
 use crate::sys::ax::fake;
 use crate::testing::scene::Scene;
@@ -230,6 +232,30 @@ impl Sim {
         mac.click_window(wsid);
     }
 
+    /// Move the mouse cursor to `point` on the screen.
+    pub fn move_mouse(&mut self, point: CGPoint) {
+        self.user().move_mouse(point);
+        if self.glide_running {
+            let mac = Rc::clone(&self.mac);
+            self.glide.mouse_moved(&mac);
+        }
+    }
+
+    /// Move the mouse cursor to the center of the window titled `title`.
+    pub fn move_mouse_to_window(&mut self, title: &str) {
+        let point = {
+            let mac = self.mac.borrow();
+            let wsid = mac.window_titled(title);
+            let frame = mac
+                .window_server()
+                .info(wsid)
+                .unwrap_or_else(|| panic!("window {title:?} is not on screen"))
+                .frame;
+            frame.mid()
+        };
+        self.move_mouse(point);
+    }
+
     /// Move or resize a window with the mouse.
     pub fn set_window_frame(&mut self, title: &str, frame: CGRect) {
         let mut mac = self.user();
@@ -300,6 +326,19 @@ impl Sim {
         assert!(!self.glide_running);
         self.glide_running = true;
         self.glide.start(&self.mac.borrow());
+    }
+
+    /// Replace Glide's configuration, as reloading the config file does.
+    pub fn update_config(&mut self, config: Arc<Config>) {
+        assert!(self.glide_running);
+        self.send(
+            Actor::SpaceManager,
+            glide::Message::SpaceManager(space_manager::Event::ConfigUpdated(config.clone())),
+        );
+        self.send(
+            Actor::Mouse,
+            glide::Message::Mouse(mouse::Request::ConfigUpdated(config)),
+        );
     }
 
     // Running the system.
