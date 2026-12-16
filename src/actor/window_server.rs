@@ -9,7 +9,7 @@ use std::time::Duration;
 use objc2::MainThreadMarker;
 use tracing::{debug, instrument, warn};
 
-use crate::actor::app::{self, AppInfo, AppThreadHandle, Quiet, WindowInfo};
+use crate::actor::app::{self, AppInfo, AppThreadHandle, Cause, Quiet, WindowInfo};
 use crate::actor::{self, reactor, space_manager, wm_controller};
 use crate::collections::HashMap;
 pub use crate::sys::app::pid_t;
@@ -75,7 +75,7 @@ pub enum Event {
     /// A new window was created.
     WindowCreated(WindowId, WindowInfo, MouseState),
     /// The main window of an application changed.
-    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet),
+    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet, Cause),
     /// A window was minimized or unminimized.
     WindowVisibilityChanged(WindowId),
     ApplicationLaunched {
@@ -157,10 +157,10 @@ impl WindowServer {
                 self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
             }
-            Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
+            Event::ApplicationMainWindowChanged(pid, wid, quiet, cause) => {
                 self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::ApplicationMainWindowChanged(
-                    pid, wid, quiet,
+                    pid, wid, quiet, cause,
                 ));
             }
             Event::WindowVisibilityChanged(window_id) => {
@@ -190,7 +190,7 @@ impl WindowServer {
                 });
             }
             Event::ReactorEvent(event) => {
-                if let reactor::Event::ApplicationActivated(pid, _) = event {
+                if let reactor::Event::ApplicationActivated(pid, _, _) = event {
                     self.send_windows_on_screen_if_changed(Some(pid));
                 }
                 self.send_reactor_event(event);
@@ -715,6 +715,7 @@ mod tests {
             1,
             Some(WindowId::new(1, 1)),
             Quiet::No,
+            Cause::Other,
         ));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
@@ -727,6 +728,7 @@ mod tests {
         h.on_event(Event::ReactorEvent(reactor::Event::ApplicationActivated(
             1,
             Quiet::No,
+            Cause::Other,
         )));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
