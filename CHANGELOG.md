@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.20](https://github.com/tmandry/glide/compare/v0.2.19...v0.2.20) (2026-12-16)
+
+
+### Bug Fixes
+
+* Restore selection when a raise is cancelled before app activation ([f6838c5](https://github.com/tmandry/glide/commit/f6838c5a50ab4efa00a84259afdd4badf0fb7fb8))
+
 ## [0.2.19](https://github.com/tmandry/glide/compare/v0.2.18...v0.2.19) (2026-12-09)
 
 This release adds left/right modifier key bindings, a menu bar warning when
