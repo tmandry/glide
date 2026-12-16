@@ -35,7 +35,7 @@ use crate::config::Config;
 use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::ax::fake;
 use crate::sys::screen::{CoordinateConverter, ScreenId, SpaceId};
-use crate::sys::window_server::{WindowId, WindowsOnScreen};
+use crate::sys::window_server::{WindowId, WindowServerId, WindowsOnScreen};
 
 /// One of Glide's actors. Each handles its messages on its own event loop.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +47,7 @@ pub enum Actor {
     App(pid_t),
     WmController,
     Dock,
+    Mouse,
 }
 
 pub enum Message {
@@ -64,6 +65,8 @@ pub enum Message {
     /// To the WmController: every app that was running when Glide started has
     /// reported or given up.
     StartupAppsReported,
+    /// To the Mouse stand-in: a request from Glide.
+    Mouse(mouse::Request),
 }
 
 /// An app actor, on its own thread.
@@ -101,12 +104,15 @@ pub struct Glide {
     sm_rx: space_manager::Receiver,
     ws_tx: window_server::Sender,
     ws_rx: window_server::Receiver,
+    mouse_rx: mouse::Receiver,
+    config: Arc<Config>,
+    /// The window the simulated cursor was last over.
+    mouse_above_window: Option<WindowServerId>,
     /// Receivers nothing reads, kept so that sends to them succeed.
     _unread: (
         UnboundedReceiver<(Span, wm_controller::WmEvent)>,
         status::Receiver,
         group_bars::Receiver,
-        mouse::Receiver,
         window_server::SkylightReceiver,
     ),
 
@@ -143,9 +149,12 @@ impl Glide {
 
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
         reactor.set_raise_manager(raise_tx);
+        reactor.set_mouse_sender(mouse_tx.clone());
+        let mut raise_manager = RaiseManager::new();
+        raise_manager.set_mouse_sender(mouse_tx.clone());
         let space_manager = SpaceManager::new(
             false,
-            config,
+            config.clone(),
             reactor_tx.clone(),
             ws_tx.clone(),
             wm_tx.clone(),
@@ -158,7 +167,7 @@ impl Glide {
 
         Glide {
             reactor,
-            raise_manager: RaiseManager::new(),
+            raise_manager,
             space_manager,
             window_server,
             ws_call: None,
@@ -168,11 +177,14 @@ impl Glide {
             sm_tx,
             sm_rx,
             ws_tx,
+            ws_rx,
+            mouse_rx,
+            config,
+            mouse_above_window: None,
             raise_lock: app::RaiseLock::default(),
             reported_focus: Vec::new(),
             selection_history: Vec::new(),
-            ws_rx,
-            _unread: (wm_rx, status_rx, group_bars_rx, mouse_rx, skylight_rx),
+            _unread: (wm_rx, status_rx, group_bars_rx, skylight_rx),
             apps: BTreeMap::new(),
             known_apps: BTreeSet::new(),
             startup_rx: None,
@@ -218,6 +230,9 @@ impl Glide {
         }
         while let Ok((_, event)) = self.ws_rx.try_recv() {
             sent.push((Actor::WindowServer, Message::WindowServer(event)));
+        }
+        while let Ok((_, request)) = self.mouse_rx.try_recv() {
+            sent.push((Actor::Mouse, Message::Mouse(request)));
         }
         if let Some(rx) = &mut self.startup_rx
             && rx.try_recv() == Err(TryRecvError::Disconnected)
@@ -315,6 +330,7 @@ impl Glide {
             (Actor::Dock, Message::Notification(Notification::MissionControl(open))) => {
                 self.sm_tx.send(space_manager::Event::ExposeActive(open));
             }
+            (Actor::Mouse, Message::Mouse(request)) => self.on_mouse_request(request, mac),
             (actor, _) => unreachable!("message delivered to the wrong actor: {actor:?}"),
         }
     }
@@ -323,6 +339,45 @@ impl Glide {
     /// server actor.
     fn reactor_event(&self, event: reactor::Event) {
         self.ws_tx.send(window_server::Event::ReactorEvent(event));
+    }
+
+    fn on_mouse_request(&mut self, request: mouse::Request, mac: &Rc<RefCell<Mac>>) {
+        match request {
+            mouse::Request::Warp(point) => mac.borrow_mut().move_mouse(point),
+            mouse::Request::RecheckHover => {
+                if self.config.settings.focus_follows_mouse {
+                    self.mouse_above_window = None;
+                    self.update_mouse_hover(mac);
+                }
+            }
+            mouse::Request::ConfigUpdated(config) => self.config = config,
+            mouse::Request::EnforceHidden | mouse::Request::ScreenParametersChanged(..) => {}
+        }
+    }
+
+    /// Handle the user moving the mouse cursor, as the real Mouse actor does
+    /// from its event tap.
+    pub fn mouse_moved(&mut self, mac: &Rc<RefCell<Mac>>) {
+        if self.config.settings.focus_follows_mouse {
+            self.update_mouse_hover(mac);
+        }
+    }
+
+    /// Tell the reactor if the cursor is over a different window than before.
+    fn update_mouse_hover(&mut self, mac: &Rc<RefCell<Mac>>) {
+        let (wsid, key_focus_pid) = {
+            let mac = mac.borrow();
+            let window_server = mac.window_server();
+            let wsid = window_server.window_at_point(window_server.cursor());
+            (wsid, wsid.and(window_server.frontmost_app()))
+        };
+        if wsid == self.mouse_above_window {
+            return;
+        }
+        self.mouse_above_window = wsid;
+        if let Some(wsid) = wsid {
+            self.reactor_tx.send(reactor::Event::MouseMovedOverWindow(wsid, key_focus_pid));
+        }
     }
 
     // The app actors.

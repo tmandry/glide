@@ -48,6 +48,7 @@ use crate::sys::app::pid_t;
 use crate::sys::ax::fake::{
     self, ENHANCED_USER_INTERFACE_ATTRIBUTE, ElementId, FRAME_ATTRIBUTE, ObserverId, Request, Value,
 };
+use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::{WindowServerId, WindowServerInfo};
 
@@ -230,6 +231,8 @@ pub struct WindowServer {
     next_wsid: u32,
     /// Apps for which `Message::MakeKey` is silently ignored.
     ignores_make_key: BTreeSet<pid_t>,
+    /// Where the mouse cursor is.
+    cursor: CGPoint,
 }
 
 struct ServerWindow {
@@ -245,6 +248,10 @@ struct ServerWindow {
 
 impl WindowServer {
     fn new(screen: CGRect, desktops: usize) -> WindowServer {
+        let cursor = CGPoint::new(
+            screen.origin.x + screen.size.width / 2.0,
+            screen.origin.y + screen.size.height / 2.0,
+        );
         WindowServer {
             screen,
             desktops: (1..=desktops as u64).map(SpaceId::new).collect(),
@@ -254,6 +261,7 @@ impl WindowServer {
             frontmost: None,
             next_wsid: 1,
             ignores_make_key: BTreeSet::new(),
+            cursor,
         }
     }
 
@@ -436,6 +444,24 @@ impl WindowServer {
 
     pub fn frontmost_app(&self) -> Option<pid_t> {
         self.frontmost
+    }
+
+    pub fn cursor(&self) -> CGPoint {
+        self.cursor
+    }
+
+    /// The frontmost normal-layer window on the desktop being shown that
+    /// contains `point`.
+    pub fn window_at_point(&self, point: CGPoint) -> Option<WindowServerId> {
+        // Matches the normal window levels in `actor::mouse`.
+        const POPUP_MENU_WINDOW_LEVEL: i32 = 101;
+        self.order.iter().copied().find(|wsid| {
+            let window = &self.windows[wsid];
+            window.desktop == Some(self.current_desktop())
+                && !window.minimized
+                && (0..POPUP_MENU_WINDOW_LEVEL).contains(&window.layer)
+                && window.frame.contains(point)
+        })
     }
 
     pub fn current_desktop(&self) -> SpaceId {
@@ -836,6 +862,11 @@ impl Mac {
     }
 
     // What the user does.
+
+    /// Move the mouse cursor to `point`.
+    pub fn move_mouse(&mut self, point: CGPoint) {
+        self.window_server.cursor = point;
+    }
 
     /// Launch an app and make it frontmost.
     pub fn launch_app(&mut self, name: &str) -> pid_t {
