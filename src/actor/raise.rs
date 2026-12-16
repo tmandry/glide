@@ -82,7 +82,7 @@ struct ActiveSequence {
 pub type Sender = mpsc::UnboundedSender<(Span, Event)>;
 type Receiver = mpsc::UnboundedReceiver<(Span, Event)>;
 
-const TIMEOUT_DURATION: Duration = Duration::from_millis(250);
+pub(crate) const TIMEOUT_DURATION: Duration = Duration::from_millis(250);
 
 impl RaiseManager {
     /// Run the raise manager task.
