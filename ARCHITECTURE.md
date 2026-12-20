@@ -7,13 +7,13 @@ This document describes the high-level architecture of Glide. It is intended to 
 The codebase is organized into three layers: **sys**, **model**, and **actor**. The dependency rule flows upward:
 
 ```
-actor → model → sys (geometry types only)
+actor → model → sys (geometry and ID types only)
 actor → sys
 ```
 
 ### sys
 
-Thin wrappers around macOS system APIs. No business logic. This includes accessibility (`AXObserver`, `AXUIElement`), window server (`CGWindowListCopyWindowInfo`, private SkyLight framework), screens and spaces, the event tap, CFRunLoop-based timers, and a single-threaded async executor that integrates futures with `CFRunLoop`.
+Thin wrappers around macOS system APIs. No business logic. This includes accessibility (`AXObserver`, `AXUIElement`), window server (`CGWindowListCopyWindowInfo`, private SkyLight framework), screens and spaces, the event tap, CFRunLoop-based timers, and a single-threaded async executor that integrates futures with `CFRunLoop`. Uses `objc2` crates (not legacy `core-foundation`/`core-graphics`), requiring `MainThreadMarker` for main-thread-only wrappers.
 
 Types defined here, like `SpaceId`, `WindowId`, `WindowServerId`, and `CGRect`, are used throughout the codebase.
 
@@ -23,7 +23,7 @@ Pure data structures and algorithms. The layout tree, weight-based sizing, selec
 
 Time-dependent methods accept an `Instant` parameter from the caller instead of calling `Instant::now()` internally. This makes the model fully deterministic and testable without sleeps or mocked clocks.
 
-The model depends on `sys` only for geometry types like `CGRect` and `CGPoint`.
+The model depends on `sys` only for geometry and identifier types (`CGRect`, `CGPoint`, `WindowId`, `pid_t`), never for syscalls or clock reads.
 
 ### actor
 
@@ -67,6 +67,8 @@ The Reactor is the central hub. Its doc comment captures its role well:
 
 After processing most events, the Reactor calls into the LayoutManager to compute window frames and sends the results to app threads.
 
+To keep record/replay deterministic, the Reactor reads `Instant::now()` at most once per loop iteration and threads `now` down to handlers. Side-effecting attachments (`Record`, `Saver`, and outbound channels like animation, raise, mouse, and status) may observe the Reactor (`Saver` and optional channels can be omitted in tests/replay) and must never feed back into Reactor state except via events through `handle_event`.
+
 The name "reactor" is a play on "reactive". It is responsible for synchronizing an event stream on one side with a model state, owned by the LayoutManager, on the other. In reality there are elements of events and stateful on both sides of the reactor, but the picture is substantially cleaned up by the time it gets to the LayoutManager. The Reactor and the system-level actors feeding into it are responsible for managing the messy reality of our limited knowledge and lack of direct control. The LayoutManager gets to see a cleaned up picture and say precisely what it wants to happen: a list of desired window frames, top-level windows, and a focused window.
 
 #### Event flow
@@ -95,6 +97,8 @@ Each window has a `TransactionId` that tracks the last write. When the Reactor s
 ### LayoutManager
 
 The LayoutManager is embedded in the Reactor, not a separate actor. This is only because it _responds_ to each event, and the actor pattern used in the rest of the application does not support that. It sits between the Reactor and the `LayoutTree` model: it receives cleaned-up events and commands, converts them into tree operations, and calculates the desired position and size of each window. It also manages floating windows.
+
+Keep the `LayoutManager` API narrow – it is an eventual public API surface. Keep operations behind `handle_command` and events rather than letting the Reactor query layout selection internals. Persistent state belongs in `model/`; any `LayoutManager` field marked `#[serde(skip)]` must be safe to reset to `Default::default()` across save/restore.
 
 Window management policy belongs here. New exceptions for special-case windows should generally go through the LayoutManager's classification path instead of being scattered across the Reactor or app threads. Nonstandard, nonresizable, layered, or app-specific special cases often float or remain untracked.
 
@@ -136,7 +140,7 @@ Configuration uses a layered merge system:
 
 A `partial_config!` macro generates a "partial" version of each config struct where all fields are `Option<T>`. This enables merging: `merge(low, high)` takes `high` when present and falls back to `low`. Validation then ensures all required fields are present and values are in range.
 
-Config is wrapped in `Arc<Config>` and flows to all actors at startup. Config changes propagate via `ConfigChanged` events.
+Config is wrapped in `Arc<Config>` and flows to all actors at startup. Pass `Arc<Config>` in at construction (clone the `Arc` rather than deriving `Clone` on `Config`, and supply defaults via test helpers). Config changes propagate via `ConfigChanged` events.
 
 Defaults should come from `glide.default.toml`, not handwritten `Default` implementations with duplicated literal values. When a config type needs `Default`, it should delegate to `Config::default()` so code paths like tests, first run, and saved-state deserialization stay aligned with the embedded defaults.
 
@@ -144,15 +148,24 @@ Defaults should come from `glide.default.toml`, not handwritten `Default` implem
 
 ### Pure model tests
 
-The model layer's determinism makes it straightforward to test. Layout tree tests construct a tree, perform operations, calculate layout with a concrete `Config`, and assert exact pixel-level frames. No mocking or timing is needed.
+The model layer's determinism makes it straightforward to test. Layout tree tests construct a tree, perform operations, and verify layout with a concrete `Config`. Prefer `Scene` relation assertions (`left_of`, `same_size_as`, etc.) and `expect-test` snapshots (see [CONTRIBUTING.md](CONTRIBUTING.md)); assert exact pixel frames only when pixels themselves are the point. No mocking or timing is needed.
 
 ### Reactor integration tests
 
 The `Apps` test harness simulates app thread responses. `simulate_events()` processes requests and generates response events. `simulate_until_quiet()` runs until no more requests are produced. This makes reactor tests self-contained.
 
+### System simulator
+
+`src/testing/sim/` models independent macOS processes (`App` and `WindowServer` on their own threads) with a library-shaped fake AX layer (`src/sys/ax.rs` + `ax/fake.rs`) and deterministic scheduling to exercise OS/actor interleavings and raise/focus races without touching the live desktop.
+
 ### Record and replay
 
-Events flowing through the Reactor can be recorded to RON files and replayed through a fresh Reactor for debugging. Every reactor test automatically replays its recording in `Drop` as consistency verification. See the CONTRIBUTING guide for usage details.
+Events flowing through the Reactor can be recorded to RON files and replayed through a fresh Reactor for debugging. Reactor tests attach a temporary recording whose `Drop` replays it (when not unwinding) to catch replay errors and crashes; verifying behavioral equivalence requires explicit assertions. See [CONTRIBUTING.md](CONTRIBUTING.md) for usage details.
+
+## Binaries
+
+- `glide_server` (`src/bin/glide_server.rs`): Main window manager process (default `cargo run` target).
+- `glide` (`src/bin/glide.rs`): CLI client communicating via `CFMessagePort` IPC.
 
 ## Design principles
 

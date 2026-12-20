@@ -6,7 +6,7 @@ Thank you for helping make Glide better! We love to see new contributors join ou
 
 Contributions can take the form of bug reports, feature requests, documentation, or code.
 
-We try to keep the codebase accessible to new contributors so you can dive in freely. Help with this is welcome. If something is unclear to you but you figure it out, please open a pull request to make it clearer.
+We try to keep the codebase accessible to new contributors so you can dive in freely. Help with this is welcome. If something is unclear to you but you figure it out, please open a pull request to make it clearer. For an overview of the layers, actors, and design principles, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Most significant features should start as [issues] so we can discuss implementation strategy and track progress. However, small fixes can be submitted as pull requests directly.
 
@@ -22,13 +22,13 @@ If you aren't sure how to go about something it is generally best to start discu
 
 We believe *perfection is a process* and do not strive to get everything perfect in the first PR. However, we do prefer to keep the amount of code as small as reasonably possible. Features that are not ready for broad consumption can be kept behind an experimental config flag, which exempts them from normal stability standards.
 
-We prefer code changes that are tested, and may ask for tests before merging. Tests should be manually verified to fail before the behavior change and succeed after. At some layers of the stack (e.g. the system level, app actor, and UI) this is not currently feasible, and we substitute with manual verification and sharing logs or screen captures instead.
+We prefer code changes that are tested, and may ask for tests before merging. Tests should be manually verified to fail before the behavior change and succeed after. At some layers of the stack (e.g. the system level and UI) automated testing is not currently feasible, and we substitute with manual verification and sharing logs or screen captures instead.
 
 Tests must be deterministic. Avoid sleeping, polling until a deadline, or anything else that depends on timing, since those tests flake on slow or busy machines. Instead, give the test a way to wait for the work to finish (for example, by joining a background thread), or pass time in as a parameter.
 
 ## Product values and architecture
 
-* **Reliability.** This is the most important. The entire architecture is built around creating order from chaos. We don't introduce new sources of determinism, like timers, whenever possible.
+* **Reliability.** This is the most important. The entire architecture is built around creating order from chaos. We don't introduce new sources of nondeterminism, like timers, whenever possible.
 * **Performance.** We the people demand a slick experience.
 
 This combination leads to some architectural principles:
