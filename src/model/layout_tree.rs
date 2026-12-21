@@ -28,6 +28,12 @@ pub enum LayoutKind {
     Scroll,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingSide {
+    Before,
+    After,
+}
+
 #[derive(Deserialize)]
 #[serde(from = "SavedLayoutTree")]
 pub struct LayoutTree {
@@ -198,6 +204,36 @@ impl LayoutTree {
         self.tree.data.size.set_weight(node, weight, &self.tree.map);
     }
 
+    pub fn weight(&self, node: NodeId) -> f32 {
+        self.tree.data.size.weight(node)
+    }
+
+    /// Insert a window in a new scroll column with `weight`, optionally placed
+    /// next to `anchor`'s column.
+    pub fn insert_scroll_column(
+        &mut self,
+        layout: LayoutId,
+        wid: WindowId,
+        anchor: Option<(NodeId, SiblingSide)>,
+        weight: f32,
+    ) -> NodeId {
+        let root = self.root(layout);
+        let column = match anchor
+            .and_then(|(node, side)| Some((self.column_of(layout, node)?, side)))
+        {
+            Some((anchor_col, SiblingSide::After)) => self.tree.mk_node().insert_after(anchor_col),
+            Some((anchor_col, SiblingSide::Before)) => {
+                self.tree.mk_node().insert_before(anchor_col)
+            }
+            None => self.tree.mk_node().push_back(root),
+        };
+        self.tree.data.size.set_kind(column, ContainerKind::Vertical);
+        self.tree.data.size.set_weight(column, weight, &self.tree.map);
+        let node = self.tree.mk_node().push_back(column);
+        self.tree.data.window.set_window(node, wid);
+        node
+    }
+
     pub fn clone_layout(&mut self, layout: LayoutId) -> LayoutId {
         let source_root = self.tree.data.layout_roots[layout].id();
         let cloned = source_root.deep_copy(&mut self.tree).make_root("layout_root");
@@ -233,6 +269,35 @@ impl LayoutTree {
         let node = self.tree.mk_node().insert_after(sibling);
         self.tree.data.window.set_window(node, wid);
         node
+    }
+
+    pub fn add_window_before(
+        &mut self,
+        layout: LayoutId,
+        sibling: NodeId,
+        wid: WindowId,
+    ) -> NodeId {
+        if sibling.parent(self.map()).is_none() {
+            // Don't attempt to add next to the root node.
+            return self.add_window_under(layout, sibling, wid);
+        }
+        let node = self.tree.mk_node().insert_before(sibling);
+        self.tree.data.window.set_window(node, wid);
+        node
+    }
+
+    /// Return representative windows for `node`'s immediate previous and next
+    /// siblings.
+    pub fn sibling_windows(&self, node: NodeId) -> (Option<WindowId>, Option<WindowId>) {
+        let map = self.map();
+        let representative = |sibling: NodeId| {
+            self.selected_window_under(sibling)
+                .or_else(|| sibling.traverse_preorder(map).find_map(|n| self.window_at(n)))
+        };
+        (
+            node.prev_sibling(map).and_then(representative),
+            node.next_sibling(map).and_then(representative),
+        )
     }
 
     /// Moves `moving_node` to be a sibling after `sibling`.
@@ -790,6 +855,35 @@ impl LayoutTree {
 
     pub fn proportion(&self, node: NodeId) -> Option<f64> {
         self.tree.data.size.proportion(&self.tree.map, node)
+    }
+
+    /// Return `node`'s share of its parent when it has at least one sibling.
+    pub fn node_proportion(&self, node: NodeId) -> Option<f32> {
+        let parent = node.parent(&self.tree.map)?;
+        if parent.children(&self.tree.map).nth(1).is_none() {
+            return None;
+        }
+        let total = self.tree.data.size.total(parent);
+        if total <= 0.0 {
+            return None;
+        }
+        Some((f64::from(self.tree.data.size.weight(node)) / total) as f32)
+    }
+
+    /// Adjust `node`'s weight so it takes `proportion` of its parent, leaving
+    /// siblings' relative weights unchanged.
+    pub fn set_node_proportion(&mut self, node: NodeId, proportion: f32) {
+        let Some(parent) = node.parent(&self.tree.map) else {
+            return;
+        };
+        let node_weight = self.tree.data.size.weight(node);
+        let other_total = self.tree.data.size.total(parent) as f32 - node_weight;
+        if other_total <= 0.0 || !proportion.is_finite() {
+            return;
+        }
+        let p = proportion.clamp(0.05, 0.95);
+        let new_weight = other_total * p / (1.0 - p);
+        self.tree.data.size.set_weight(node, new_weight, &self.tree.map);
     }
 
     pub fn last_ungrouped_container_kind(&self, node: NodeId) -> ContainerKind {
@@ -2496,5 +2590,57 @@ mod tests {
         assert!(!tree.is_visible(tab1));
         assert!(!tree.is_visible(tab2));
         assert!(tree.is_visible(outer_tab));
+    }
+
+    #[test]
+    fn add_window_before_and_restore_proportion() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+
+        // Sole window has no sibling proportion to preserve.
+        let w1 = tree.add_window_under(layout, root, w(1, 1));
+        assert_eq!(tree.node_proportion(w1), None);
+        assert_eq!(tree.sibling_windows(w1), (None, None));
+
+        let w2 = tree.add_window_after(layout, w1, w(1, 2));
+        tree.set_node_proportion(w1, 0.3);
+        let prop = tree.node_proportion(w1).unwrap();
+        assert!((prop - 0.3).abs() < 1e-4, "got {prop}");
+        assert_eq!(tree.sibling_windows(w1), (None, Some(w(1, 2))));
+
+        tree.remove_window_from(layout, w(1, 1));
+        let restored = tree.add_window_before(layout, w2, w(1, 1));
+        tree.set_node_proportion(restored, prop);
+        let screen = rect(0, 0, 1000, 1000);
+        assert_eq!(
+            tree.calculate_layout(layout, screen, &Config::default()),
+            vec![
+                (w(1, 1), rect(0, 0, 300, 1000)),
+                (w(1, 2), rect(300, 0, 700, 1000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_scroll_column_places_next_to_anchor_with_weight() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_scroll_layout();
+        let w1 = tree.insert_scroll_column(layout, w(1, 1), None, 0.4);
+        let w2 = tree.insert_scroll_column(layout, w(1, 2), Some((w1, SiblingSide::After)), 0.6);
+        let w3 = tree.insert_scroll_column(layout, w(1, 3), Some((w2, SiblingSide::Before)), 0.5);
+        let weights: Vec<_> =
+            tree.columns(layout).into_iter().map(|col| tree.weight(col)).collect();
+        let ordered: Vec<_> = tree
+            .windows_in_order(layout)
+            .into_iter()
+            .filter_map(|n| tree.window_at(n))
+            .collect();
+        assert_eq!(tree.window_at(w3), Some(w(1, 3)));
+        assert_eq!(ordered, vec![w(1, 1), w(1, 3), w(1, 2)]);
+        assert_eq!(weights.len(), 3);
+        assert!((weights[0] - 0.4).abs() < 1e-6);
+        assert!((weights[1] - 0.5).abs() < 1e-6);
+        assert!((weights[2] - 0.6).abs() < 1e-6);
     }
 }

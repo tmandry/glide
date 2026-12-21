@@ -15,6 +15,6 @@ mod tree;
 mod window;
 
 pub use layout_mapping::SpaceLayoutMapping;
-pub use layout_tree::{LayoutId, LayoutKind, LayoutTree};
+pub use layout_tree::{LayoutId, LayoutKind, LayoutTree, SiblingSide};
 pub use size::{ContainerKind, Direction, GroupBarInfo, Orientation};
 pub use tree::NodeId;
