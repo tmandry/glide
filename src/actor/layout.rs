@@ -15,7 +15,7 @@ use crate::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
 use crate::config::{Config, NewWindowPlacement, ScrollConfig, WindowRule, WindowRuleConditions};
 use crate::model::scroll_viewport::ViewportState;
 use crate::model::{
-    ContainerKind, Direction, LayoutId, LayoutKind, LayoutTree, NodeId, Orientation,
+    ContainerKind, Direction, LayoutId, LayoutKind, LayoutTree, NodeId, Orientation, SiblingSide,
     SpaceLayoutMapping,
 };
 use crate::sys::app::pid_t;
@@ -69,6 +69,8 @@ pub enum LayoutEvent {
     /// Updates the set of windows for a given app and space.
     WindowsOnScreenUpdated(SpaceId, pid_t, Vec<(WindowId, LayoutWindowInfo)>),
     WindowAdded(SpaceId, WindowId, LayoutWindowInfo),
+    WindowMinimized(WindowId),
+    WindowRestored(SpaceId, WindowId, LayoutWindowInfo),
     WindowRemoved(WindowId),
     WindowSpaceChanged {
         wid: WindowId,
@@ -214,6 +216,8 @@ pub struct LayoutManager {
     #[serde(skip)]
     active_floating_windows: ActiveFloatingWindows,
     #[serde(skip)]
+    minimized_windows: HashMap<WindowId, MinimizedWindow>,
+    #[serde(skip)]
     focused_window: Option<WindowId>,
     /// Last window focused in floating mode.
     #[serde(skip)]
@@ -242,6 +246,28 @@ pub struct LayoutManager {
 struct FloatingRestoreFrame {
     #[serde(with = "CGRectDef")]
     frame: CGRect,
+}
+
+#[derive(Debug, Default)]
+struct MinimizedWindow {
+    placements: HashMap<LayoutId, SavedTiledPlacement>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SavedTiledPlacement {
+    Tree {
+        proportion: Option<f32>,
+        prev_sibling: Option<WindowId>,
+        next_sibling: Option<WindowId>,
+    },
+    Scroll {
+        column_weight: f32,
+        prev_col: Option<WindowId>,
+        next_col: Option<WindowId>,
+        in_col_proportion: Option<f32>,
+        prev_in_col: Option<WindowId>,
+        next_in_col: Option<WindowId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -345,6 +371,7 @@ impl LayoutManager {
             floating_windows: Default::default(),
             floating_restore_frames: Default::default(),
             active_floating_windows: Default::default(),
+            minimized_windows: Default::default(),
             focused_window: None,
             last_floating_focus: None,
             viewports: Default::default(),
@@ -553,6 +580,7 @@ impl LayoutManager {
                 let floating_active = self.active_floating_windows.reset_app(space, pid);
                 let mut add_floating = Vec::new();
                 let mut new_windows = Vec::new();
+                let mut restored_windows = Vec::new();
                 let tree_windows = windows
                     .iter()
                     .map(|(wid, _info)| *wid)
@@ -564,6 +592,10 @@ impl LayoutManager {
                         }
                         if self.tree.window_node(layout, *wid).is_some() {
                             return true;
+                        }
+                        if self.minimized_windows.contains_key(wid) {
+                            restored_windows.push(*wid);
+                            return false;
                         }
                         match classify_window(&self.window_rules, window_map.get(wid).unwrap()) {
                             WindowClass::Untracked => false,
@@ -586,6 +618,9 @@ impl LayoutManager {
                 for wid in new_windows {
                     self.add_scroll_window(layout, wid);
                 }
+                for wid in restored_windows {
+                    self.restore_window_on_space(space, wid, window_map.get(&wid).unwrap());
+                }
                 for wid in add_floating {
                     self.add_floating_window(wid, Some(space));
                 }
@@ -593,11 +628,13 @@ impl LayoutManager {
             LayoutEvent::AppsRunningUpdated(hash_set) => {
                 self.tree.retain_apps(|pid| hash_set.contains(&pid));
                 self.floating_restore_frames.retain(|wid, _| hash_set.contains(&wid.pid));
+                self.minimized_windows.retain(|wid, _| hash_set.contains(&wid.pid));
             }
             LayoutEvent::AppClosed(pid) => {
                 self.tree.remove_windows_for_app(pid);
                 self.floating_windows.remove_all_for_pid(pid);
                 self.floating_restore_frames.retain(|wid, _| wid.pid != pid);
+                self.minimized_windows.retain(|wid, _| wid.pid != pid);
             }
             LayoutEvent::WindowAdded(space, wid, info) => {
                 self.debug_tree(space);
@@ -617,11 +654,37 @@ impl LayoutManager {
                     WindowClass::Untracked => (),
                 }
             }
+            LayoutEvent::WindowMinimized(wid) => {
+                self.cancel_interactive_state_for(wid);
+                self.last_floating_focus.take_if(|f| *f == wid);
+                if self.floating_windows.contains(&wid) {
+                    self.active_floating_windows.remove_all(wid);
+                    return EventResponse::default();
+                }
+                let mut placements = HashMap::default();
+                let layouts: Vec<_> =
+                    self.layout_mapping.values().flat_map(|m| m.layouts()).collect();
+                for layout in layouts {
+                    let Some(node) = self.tree.window_node(layout, wid) else {
+                        continue;
+                    };
+                    let placement = self.capture_tiled_placement(layout, node);
+                    placements.insert(layout, placement);
+                    self.tree.remove_window_from(layout, wid);
+                }
+                if !placements.is_empty() {
+                    self.minimized_windows.insert(wid, MinimizedWindow { placements });
+                }
+            }
+            LayoutEvent::WindowRestored(space, wid, info) => {
+                self.restore_window_on_space(space, wid, &info);
+            }
             LayoutEvent::WindowRemoved(wid) => {
                 self.cancel_interactive_state_for(wid);
                 self.tree.remove_window(wid);
                 self.floating_windows.remove(&wid);
                 self.floating_restore_frames.remove(&wid);
+                self.minimized_windows.remove(&wid);
             }
             LayoutEvent::WindowFrameChanged { wid, frame } => {
                 if self.floating_windows.contains(&wid) {
@@ -1149,6 +1212,121 @@ impl LayoutManager {
         }
         self.floating_windows.remove(&wid);
     }
+
+    fn capture_tiled_placement(&self, layout: LayoutId, node: NodeId) -> SavedTiledPlacement {
+        if self.tree.is_scroll_layout(layout)
+            && let Some(col) = self.tree.column_of(layout, node)
+        {
+            let (prev_col, next_col) = self.tree.sibling_windows(col);
+            let (prev_in_col, next_in_col) = self.tree.sibling_windows(node);
+            SavedTiledPlacement::Scroll {
+                column_weight: self.tree.weight(col),
+                prev_col,
+                next_col,
+                in_col_proportion: self.tree.node_proportion(node),
+                prev_in_col,
+                next_in_col,
+            }
+        } else {
+            let (prev_sibling, next_sibling) = self.tree.sibling_windows(node);
+            SavedTiledPlacement::Tree {
+                proportion: self.tree.node_proportion(node),
+                prev_sibling,
+                next_sibling,
+            }
+        }
+    }
+
+    fn restore_window_on_space(&mut self, space: SpaceId, wid: WindowId, info: &LayoutWindowInfo) {
+        let mut saved = self.minimized_windows.remove(&wid);
+        self.floating_restore_frames
+            .entry(wid)
+            .or_insert(FloatingRestoreFrame { frame: info.frame });
+        if self.floating_windows.contains(&wid) {
+            self.add_floating_window(wid, Some(space));
+            return;
+        }
+        let layout = self.layout(space);
+        if self.tree.window_node(layout, wid).is_some() {
+            return;
+        }
+        // Keep windows that were tiled before minimizing tiled on restore.
+        let class = if saved.is_some() {
+            WindowClass::Regular
+        } else {
+            classify_window(&self.window_rules, info)
+        };
+        match class {
+            WindowClass::Untracked => (),
+            WindowClass::FloatByDefault => self.add_floating_window(wid, Some(space)),
+            WindowClass::Regular => {
+                let placement = saved.as_mut().and_then(|s| s.placements.remove(&layout));
+                self.insert_restored_window(layout, wid, placement);
+            }
+        }
+    }
+
+    fn insert_restored_window(
+        &mut self,
+        layout: LayoutId,
+        wid: WindowId,
+        placement: Option<SavedTiledPlacement>,
+    ) {
+        let anchor_in = |tree: &LayoutTree, prev: Option<WindowId>, next: Option<WindowId>| {
+            prev.and_then(|p| tree.window_node(layout, p))
+                .map(|n| (n, SiblingSide::After))
+                .or_else(|| {
+                    next.and_then(|n| tree.window_node(layout, n)).map(|n| (n, SiblingSide::Before))
+                })
+        };
+        match placement {
+            Some(SavedTiledPlacement::Tree {
+                proportion,
+                prev_sibling,
+                next_sibling,
+            }) => {
+                let node = match anchor_in(&self.tree, prev_sibling, next_sibling) {
+                    Some((anchor, SiblingSide::After)) => {
+                        self.tree.add_window_after(layout, anchor, wid)
+                    }
+                    Some((anchor, SiblingSide::Before)) => {
+                        self.tree.add_window_before(layout, anchor, wid)
+                    }
+                    None => self.tree.add_window_after(layout, self.tree.selection(layout), wid),
+                };
+                if let Some(p) = proportion {
+                    self.tree.set_node_proportion(node, p);
+                }
+            }
+            Some(SavedTiledPlacement::Scroll {
+                column_weight,
+                prev_col,
+                next_col,
+                in_col_proportion,
+                prev_in_col,
+                next_in_col,
+            }) => {
+                if let Some((anchor, side)) = anchor_in(&self.tree, prev_in_col, next_in_col) {
+                    let node = match side {
+                        SiblingSide::After => self.tree.add_window_after(layout, anchor, wid),
+                        SiblingSide::Before => self.tree.add_window_before(layout, anchor, wid),
+                    };
+                    if let Some(p) = in_col_proportion {
+                        self.tree.set_node_proportion(node, p);
+                    }
+                } else {
+                    let anchor = anchor_in(&self.tree, prev_col, next_col);
+                    self.tree.insert_scroll_column(layout, wid, anchor, column_weight);
+                }
+            }
+            None if self.tree.is_scroll_layout(layout) => {
+                self.add_scroll_window(layout, wid);
+            }
+            None => {
+                self.tree.add_window_after(layout, self.tree.selection(layout), wid);
+            }
+        }
+    }
 }
 
 /// Tracks which floating windows are present on each space.
@@ -1167,6 +1345,14 @@ impl ActiveFloatingWindows {
             && let Some(wids) = by_pid.get_mut(&wid.pid)
         {
             wids.remove(&wid);
+        }
+    }
+
+    fn remove_all(&mut self, wid: WindowId) {
+        for by_pid in self.by_space.values_mut() {
+            if let Some(wids) = by_pid.get_mut(&wid.pid) {
+                wids.remove(&wid);
+            }
         }
     }
 
@@ -3347,5 +3533,165 @@ mod tests {
             ]
         );
         assert_eq!(response.focus_window, Some(WindowId::new(1, 2)));
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_resized_tree_proportion() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 1000, 1000);
+        let w1 = WindowId::new(1, 1);
+        let w2 = WindowId::new(1, 2);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], w1, false));
+        _ = mgr.handle_command(
+            Some(space),
+            &[space],
+            Resize {
+                direction: Some(Direction::Right),
+                percent: -20.0,
+            },
+        );
+        let before = mgr.layout_sorted(space, screen);
+        assert_eq!(
+            before,
+            vec![(w1, rect(0, 0, 300, 1000)), (w2, rect(300, 0, 700, 1000))]
+        );
+
+        _ = mgr.handle_event(WindowMinimized(w1));
+        assert_eq!(
+            mgr.layout_sorted(space, screen),
+            vec![(w2, rect(0, 0, 1000, 1000))]
+        );
+
+        _ = mgr.handle_event(WindowRestored(space, w1, win_info()));
+        assert_eq!(mgr.layout_sorted(space, screen), before);
+        assert!(!mgr.minimized_windows.contains_key(&w1));
+    }
+
+    #[test]
+    fn restoring_sole_minimized_window_after_new_window_does_not_crush_sibling() {
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 1000, 1000);
+        let w1 = WindowId::new(1, 1);
+        let w2 = WindowId::new(1, 2);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowAdded(space, w1, win_info()));
+        _ = mgr.handle_event(WindowMinimized(w1));
+        _ = mgr.handle_event(WindowAdded(space, w2, win_info()));
+        _ = mgr.handle_event(WindowRestored(space, w1, win_info()));
+
+        assert_eq!(
+            mgr.layout_sorted(space, screen),
+            vec![(w1, rect(500, 0, 500, 1000)), (w2, rect(0, 0, 500, 1000))]
+        );
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_scroll_column_width() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        mgr.set_config(&config_with_scroll(true, LayoutKind::Scroll));
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 1000, 600);
+        let w1 = WindowId::new(1, 1);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], w1, false));
+        _ = mgr.handle_command(
+            Some(space),
+            &[space],
+            Resize {
+                direction: Some(Direction::Right),
+                percent: 20.0,
+            },
+        );
+        let layout = mgr.layout(space);
+        let before_weight = mgr
+            .tree
+            .weight(mgr.tree.column_of(layout, mgr.tree.window_node(layout, w1).unwrap()).unwrap());
+
+        _ = mgr.handle_event(WindowMinimized(w1));
+        _ = mgr.handle_event(WindowRestored(space, w1, win_info()));
+
+        let after_weight = mgr
+            .tree
+            .weight(mgr.tree.column_of(layout, mgr.tree.window_node(layout, w1).unwrap()).unwrap());
+        assert!((after_weight - before_weight).abs() < 1e-6);
+        let ordered: Vec<_> = mgr.tree.columns(layout);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            mgr.tree.window_node(layout, w1).and_then(|n| mgr.tree.column_of(layout, n)),
+            Some(ordered[0])
+        );
+    }
+
+    #[test]
+    fn windows_on_screen_updated_restores_minimized_window_with_saved_size() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 1000, 1000);
+        let w1 = WindowId::new(1, 1);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], w1, false));
+        _ = mgr.handle_command(
+            Some(space),
+            &[space],
+            Resize {
+                direction: Some(Direction::Right),
+                percent: -20.0,
+            },
+        );
+        let before = mgr.layout_sorted(space, screen);
+
+        _ = mgr.handle_event(WindowMinimized(w1));
+        // SpaceChanged arriving before WindowRestored delivers both windows.
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 2)));
+        assert_eq!(mgr.layout_sorted(space, screen), before);
+        assert!(!mgr.minimized_windows.contains_key(&w1));
+    }
+
+    #[test]
+    fn floating_window_stays_floating_and_closing_minimized_cleans_up() {
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 1000, 1000);
+        let w1 = WindowId::new(1, 1);
+        let f1 = WindowId::new(1, 2);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], f1, false));
+        _ = mgr.handle_command(Some(space), &[space], LayoutCommand::ToggleWindowFloating);
+        assert!(mgr.floating_windows.contains(&f1));
+
+        _ = mgr.handle_event(WindowMinimized(f1));
+        assert!(mgr.floating_windows.contains(&f1));
+        assert_eq!(mgr.active_floating_windows.in_space(space).count(), 0);
+        _ = mgr.handle_event(WindowRestored(space, f1, win_info()));
+        assert!(mgr.floating_windows.contains(&f1));
+        assert_eq!(
+            mgr.active_floating_windows.in_space(space).collect::<Vec<_>>(),
+            vec![f1]
+        );
+
+        _ = mgr.handle_event(WindowMinimized(w1));
+        assert!(mgr.minimized_windows.contains_key(&w1));
+        _ = mgr.handle_event(WindowRemoved(w1));
+        assert!(!mgr.minimized_windows.contains_key(&w1));
     }
 }

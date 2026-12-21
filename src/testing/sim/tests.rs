@@ -426,10 +426,56 @@ fn window_promoted_from_below_normal_layer_on_main_window_change_is_tiled() {
     });
 }
 
-// TODO: Fails once A1 is minimized, as in `apps::minimize_and_restore`. See
-// https://github.com/tmandry/glide/issues/209.
 #[test]
-#[ignore]
+fn restoring_a_window_leaves_its_apps_windows_on_other_desktop_alone() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, a, .. } = TwoDesktops::new(schedule);
+        sim.minimize_window("A1");
+        sim.run();
+        sim.switch_desktop(2);
+        sim.run();
+        sim.open_window(a, "A3");
+        sim.run();
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+
+        sim.restore_window("A1");
+        sim.run();
+        assert_eq!(sim.current_desktop(), 1, "{schedule:?}");
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        assert_eq!(sim.tiled(2), ["A3", "B1", "B2"], "{schedule:?}");
+    });
+}
+
+#[test]
+fn restoring_a_window_from_another_desktop_preserves_resized_width() {
+    Schedule::each(|schedule| {
+        let TwoDesktops { mut sim, .. } = TwoDesktops::new(schedule);
+        sim.click_window("A1");
+        sim.run();
+        sim.command(LayoutCommand::Resize {
+            direction: Some(Direction::Right),
+            percent: -20.0,
+        });
+        sim.run();
+        let before_a1 = sim.scene().frame("A1");
+        let before_a2 = sim.scene().frame("A2");
+        assert!(before_a1.size.width < before_a2.size.width, "{schedule:?}");
+
+        sim.minimize_window("A1");
+        sim.run();
+        sim.switch_desktop(2);
+        sim.run();
+
+        sim.restore_window("A1");
+        sim.run();
+        assert_eq!(sim.current_desktop(), 1, "{schedule:?}");
+        assert_eq!(sim.tiled(1), ["A1", "A2"], "{schedule:?}");
+        assert_eq!(sim.scene().frame("A1"), before_a1, "{schedule:?}");
+        assert_eq!(sim.scene().frame("A2"), before_a2, "{schedule:?}");
+    });
+}
+
+#[test]
 fn restoring_a_window_shows_its_desktop() {
     Schedule::each(|schedule| {
         let TwoDesktops { mut sim, .. } = TwoDesktops::new(schedule);
