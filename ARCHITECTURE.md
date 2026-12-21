@@ -1,225 +1,116 @@
 # Architecture
 
-This document describes the high-level architecture of Glide. It is intended to help new contributors orient themselves and to document the design principles that guide the codebase. For build and contribution instructions, see [CONTRIBUTING.md](CONTRIBUTING.md).
+When a window changes size, did the user resize it, or did the app finally get around to doing what we asked it to do? If the user dragged an edge, the other windows should follow. If the app is replying to our own write, changing the layout again can start a feedback loop.
+
+The [Reactor](src/actor/reactor.rs) and the system-level actors feeding into it deal with the messy reality of our limited knowledge and lack of direct control. The [LayoutManager](src/actor/layout.rs) gets to see a cleaned up picture and say precisely what it wants to happen – where the windows should go, which ones should be on top, and which one should have focus.
+
+For build, testing, and debugging workflows, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Layers
 
-The codebase is organized into three layers: **sys**, **model**, and **actor**. The dependency rule flows upward:
+The codebase is organized into three main layers: [`actor`](src/actor/), [`model`](src/model/), and [`sys`](src/sys/).
 
-```
-actor → model → sys (geometry and ID types only)
-actor → sys
-```
+`actor` owns resources and drives side effects. Actors use `model` to compute layouts and `sys` to interact with macOS.
 
-### sys
+Keep `model` pure and independent of `actor`. Pass an `Instant` when a calculation depends on time, leaving clock reads, system calls, and I/O to the caller. Limit `model`'s use of `sys` to geometry helpers and identifiers. When a model calculation just carries a window ID through, make it generic over the ID; use concrete IDs where the data structure owns them.
 
-Thin wrappers around macOS system APIs. No business logic. This includes accessibility (`AXObserver`, `AXUIElement`), window server (`CGWindowListCopyWindowInfo`, private SkyLight framework), screens and spaces, the event tap, CFRunLoop-based timers, and a single-threaded async executor that integrates futures with `CFRunLoop`. Uses `objc2` crates (not legacy `core-foundation`/`core-graphics`), requiring `MainThreadMarker` for main-thread-only wrappers.
+`sys` wraps macOS APIs using `objc2` crates. Keep window management policy out of these wrappers.
 
-Types defined here, like `SpaceId`, `WindowId`, `WindowServerId`, and `CGRect`, are used throughout the codebase.
-
-### model
-
-Pure data structures and algorithms. The layout tree, weight-based sizing, selection tracking, and animation models all live here. The model layer has no side effects: it does not perform I/O, call system APIs, or read the clock.
-
-Time-dependent methods accept an `Instant` parameter from the caller instead of calling `Instant::now()` internally. This makes the model fully deterministic and testable without sleeps or mocked clocks.
-
-The model depends on `sys` only for geometry and identifier types (`CGRect`, `CGPoint`, `WindowId`, `pid_t`), never for syscalls or clock reads.
-
-### actor
-
-Event-driven actors that own resources and drive side effects. Each actor has a channel and processes events in a loop. The actor layer is the only place where time, I/O, and OS interaction happen.
-
-### config
-
-Configuration types, parsing, validation, and a layered merge system. Config is orthogonal to the three main layers and used by both `model` (for layout parameters) and `actor` (for behavior settings).
-
-### ui
-
-Native AppKit UI components: group indicator bars, the status bar icon, and the accessibility permission flow.
+Both actors and the model use [`config`](src/config.rs). Native AppKit components live in [`ui`](src/ui/).
 
 ## Actors
 
-The main actors are:
+[`glide_server`](src/bin/glide_server.rs) starts the window manager and wires the actors together – it is the default `cargo run` target. The [`glide` CLI](src/bin/glide.rs) talks to the running server over `CFMessagePort`.
 
-| Actor | Thread | Role |
-|-------|--------|------|
-| **WmController** | main | Top-level orchestrator. Handles space enable/disable, hotkey registration, app thread spawning, config changes. |
-| **Reactor** | dedicated | Central event processor. Maintains coherence between system and model state. |
-| **App** (per-process) | dedicated | Manages one application via accessibility APIs. Reads and writes window frames, observes AX notifications. |
-| **WindowServer** | main | Mirrors the macOS window server. Owns the `ScreenCache`, computes screen/space configuration, snapshots visible windows, and detects window destruction via SkyLight. |
-| **NotificationCenter** | main | Mirrors `NSNotificationCenter`. Observes NSWorkspace events and gathers `NSScreenInfo` on the main thread. Routes screen/space events to `WindowServer` and app lifecycle events to `WmController`. |
-| **Dock** | main | Mirrors the Dock process. Detects Mission Control (Exposé) entry and exit via accessibility observations on the Dock. |
-| **Mouse** | main | CGEvent tap for mouse events: focus-follows-mouse, cursor warping and hiding, scroll wheel. |
-| **RaiseManager** | inline task | Sequences window raise requests with correct ordering and timeouts. |
-| **Status** | main | Menu bar status icon. |
-| **GroupBars** | main | Tab/stack indicator overlay windows. |
-| **MessageServer** | main | CLI IPC via CFMessagePort. |
+Several actors mirror parts of macOS that have their own state and run concurrently:
 
-Several of these actors – `App`, `WindowServer`, `Dock` – correspond to external macOS processes or subsystems that have their own internal state and operate concurrently. Reflecting the operating system architecture in these actors allows us to reason more effectively about how data and events flow through the system.
+- **Per-app threads:** Each managed application gets its own [app thread](src/actor/app.rs) for Accessibility reads and writes. Other apps can keep handling requests while one app waits on Accessibility; raises across apps share a lock so they don't steal focus from each other.
+- **Main thread ([startup](src/bin/glide_server.rs)):** `WmController` starts app threads, registers hotkeys, and dispatches commands; `NotificationCenter` sends it app lifecycle and activation events and sends display and space changes to `WindowServer`. `Mouse` and `GroupBars` send pointer, scroll, and tab events directly to the Reactor.
+- **Reactor thread ([loop](src/actor/reactor.rs)):** `Reactor` shares its thread with `WindowServer`, `SpaceManager`, `RaiseManager`, and `AnimationManager`. `RaiseManager` sequences raises, and `AnimationManager` animates window-frame transitions. `WindowServer` tracks visible windows and spaces. `SpaceManager` filters out disabled spaces, tells `WmController` when hotkeys should be active, and asks `WindowServer` for a fresh list of visible windows when Mission Control closes or space enablement changes.
+- **Background threads:** `Updater` checks for releases and coordinates self-updates, and `Saver` writes saved state to disk off the Reactor thread.
 
-Actors communicate via unbounded MPSC channels from tokio. A custom `Sender<Event>` wrapper attaches a `tracing::Span` to every message for distributed trace correlation across actor boundaries. Send errors are silently ignored – they only happen during shutdown.
+Actors communicate over unbounded channels. The [channel wrapper](src/actor.rs) attaches the current tracing span to each message so you can follow an event across threads.
 
 ### The Reactor
 
-The Reactor is the central hub. Its doc comment captures its role well:
+The name "reactor" is a play on "reactive". The Reactor keeps the model in sync with what we know about the system. Don't try to force a global view when that doesn't mesh with how the OS works – as each app reports its windows, we start working with them while waiting to hear from other apps.
 
-> The Reactor's job is to maintain coherence between the system and model state. It takes events from the rest of the system and builds a coherent picture of what is going on.
+A frame report takes this path through Glide:
 
-After processing most events, the Reactor calls into the LayoutManager to compute window frames and sends the results to app threads.
-
-To keep record/replay deterministic, the Reactor reads `Instant::now()` at most once per loop iteration and threads `now` down to handlers. Side-effecting attachments (`Record`, `Saver`, and outbound channels like animation, raise, mouse, and status) may observe the Reactor (`Saver` and optional channels can be omitted in tests/replay) and must never feed back into Reactor state except via events through `handle_event`.
-
-The name "reactor" is a play on "reactive". It is responsible for synchronizing an event stream on one side with a model state, owned by the LayoutManager, on the other. In reality there are elements of events and stateful on both sides of the reactor, but the picture is substantially cleaned up by the time it gets to the LayoutManager. The Reactor and the system-level actors feeding into it are responsible for managing the messy reality of our limited knowledge and lack of direct control. The LayoutManager gets to see a cleaned up picture and say precisely what it wants to happen: a list of desired window frames, top-level windows, and a focused window.
-
-#### Event flow
-
-Events flow inward to the Reactor from all sources, and requests flow outward to app threads:
-
-```
-NotificationCenter ─(focused/terminated app)→ WmController → SpaceManager → Reactor
-                   ─(launched app)─→ spawn App thread
-                   ─(screen/space)─→ WindowServer ───→ SpaceManager ──→ Reactor
-Dock ─────────────────────────────────────────────────→ SpaceManager ──→ Reactor
-Mouse (CGEventTap) ─────────────────────────────────────────────────────→ Reactor
-App threads (per-process) ─────────→ WindowServer ───→ SpaceManager ──→ Reactor
-Hotkeys ────────────────────────────→ WmController ──→ SpaceManager ──→ Reactor
-CLI (CFMessagePort) ──→ Server ────→ WmController ──→ SpaceManager ──→ Reactor
-SpaceManager ─(HotkeysActive)───────→ WmController
-             ─(RequestSpaceRefresh)→ WindowServer
+```text
+app thread → WindowServer → SpaceManager → Reactor
 ```
 
-The Reactor produces a cleaned up stream of events for the LayoutManager, which returns desired window frames (position and size), raises, and UI state. The reactor turns these into requests for the App threads (set window frame, raise, begin/end animation), the RaiseManager, GroupBars, and Status actors.
+Each time the Reactor sends a new target frame for a window, it increments that window's `TransactionId`. The app thread tags frame changes with the last transaction it saw. When a frame report says the mouse button is up, the Reactor can resume writing to a window the user was resizing. It ignores the frame itself if the transaction IDs differ or the app marked it as a response to our own write.
 
-#### Transaction-based consistency between Reactor and App threads
+For an ordinary tiled user resize, the Reactor passes the old and new frames to the LayoutManager, which adjusts the weights of the affected windows. The Reactor then asks for the new layout and sends frame updates to the app threads. While the user is dragging an edge we leave that window alone – otherwise we'd be fighting the mouse.
 
-Each window has a `TransactionId` that tracks the last write. When the Reactor sends a frame update, it increments the transaction. Events from app threads carry the last transaction the app saw. Stale reads – events that arrived before the app processed our last write – are ignored. This prevents feedback loops caused by accessibility API delays.
+### Determinism
+
+Keep the Reactor's decisions deterministic given the same starting state, events, and timestamps. The live Reactor loop reads `Instant::now()` at most once per active branch and passes that `Instant` down to the handlers so every decision in the iteration uses the same time. Recorded traces don't capture iteration timestamps, so replay calls `handle_event`, which reads `Instant::now()` for each event.
+
+Tests and replay can omit the saver and some outgoing channels. Any feedback from recording, saving, or acting on a request must come back through the Reactor's event handler. For example, when a request to raise a window times out, `RaiseManager` sends the Reactor a timeout event, letting tests replay that event without raising a real window or waiting for a timer.
 
 ### LayoutManager
 
-The LayoutManager is embedded in the Reactor, not a separate actor. This is only because it _responds_ to each event, and the actor pattern used in the rest of the application does not support that. It sits between the Reactor and the `LayoutTree` model: it receives cleaned-up events and commands, converts them into tree operations, and calculates the desired position and size of each window. It also manages floating windows.
+The LayoutManager lives inside the Reactor because it _responds_ to each event, while our usual actor channels are one-way. The Reactor can call the LayoutManager directly and use its response while handling the same event.
 
-Keep the `LayoutManager` API narrow – it is an eventual public API surface. Keep operations behind `handle_command` and events rather than letting the Reactor query layout selection internals. Persistent state belongs in `model/`; any `LayoutManager` field marked `#[serde(skip)]` must be safe to reset to `Default::default()` across save/restore.
+Window management policy belongs here. If certain windows should float or be ignored by default, add the exception in the LayoutManager's window-classification path in [`src/actor/layout.rs`](src/actor/layout.rs).
 
-Window management policy belongs here. New exceptions for special-case windows should generally go through the LayoutManager's classification path instead of being scattered across the Reactor or app threads. Nonstandard, nonresizable, layered, or app-specific special cases often float or remain untracked.
+Keep the LayoutManager API narrow – we expect to make it public eventually. Use events and `handle_command` for layout operations so the Reactor doesn't have to inspect the tree's selection to implement a command.
+
+Put persistent layout state in `model`. Any LayoutManager field marked `#[serde(skip)]` must be safe to reset to its default on restore. Advance the generation whenever serialized layout state may have changed so autosave knows to look for changes.
 
 ## The layout tree
 
-The `LayoutTree` is the central data structure. It wraps a generic `Tree<Components>` where `Components` bundles three data observers:
+[`LayoutTree`](src/model/layout_tree.rs) stores multiple layouts, each with its own root. A split divides available width or height among its children in proportion to their weights; tabbed and stacked groups place their children on top of one another.
 
-- **Size**: weight-based sizing info per node
-- **Selection**: selected path through the tree
-- **Window**: two-way mapping between leaf nodes and `WindowId`
+The underlying [tree](src/model/tree.rs) gives each node a stable ID for its lifetime. Observers use these IDs to track sizes, selection, and the windows at the leaves. A moved subtree keeps its node IDs and window mappings; if the selection should follow it, update the selected path under the new parent.
 
-### Generic N-ary tree
+When an ordinary container loses a child, empty containers are removed and redundant single-child containers collapse. Roots have exceptions: an empty root resets instead of being removed, a sole leaf doesn't replace a root, and a scroll root stays even with one column. Removing a root requires access to the tree, so you must remove it explicitly – dropping a live `OwnedNode` panics.
 
-The underlying tree is backed by a single `SlotMap<NodeId, Node>`. This gives O(1) access, stable identifiers across mutations, and lets multiple components store parallel per-node data in `SecondaryMap<NodeId, _>`. The tree is not pointer-based – it uses slotmap indices with parent/child/sibling links.
+### Screen sizes
 
-The tree uses an **observer pattern**: structural mutations fire lifecycle callbacks (`added_to_forest`, `added_to_parent`, `removing_from_parent`, `removed_child`, `removed_from_forest`) that each component handles independently. This avoids coupling between the sizing, selection, and window systems.
+You might want a different layout on your laptop than on an external display. [`SpaceLayoutMapping`](src/model/layout_mapping.rs) remembers layouts selected or marked for retention at each screen size on a space, and reuses the active layout at a size with no remembered layout.
 
-When a child is removed and its parent becomes empty or has a single child, the observer automatically removes the empty parent or promotes the sole child. This keeps the tree minimal without manual cleanup and chain-reacts up the tree.
+When an edit should stick to this screen size, call `prepare_modify` and edit the layout ID it returns. This marks the layout for retention and copies it if another reference still needs the original. Reference counting discards layouts that fall out of use.
 
-**Ownership model.** `OwnedNode` is an RAII type that panics on drop if not explicitly removed, preventing accidental resource leaks. `UnattachedNode`, `DetachedNode`, and `ReattachedNode` use typestate to enforce the correct sequence of tree operations at compile time.
+### Scroll layout
 
-### Weight-based sizing
+The experimental scroll layout, inspired by niri and PaperWM, uses the same tree and selection model. The root's children form a horizontal strip of columns, and a [viewport](src/model/scroll_viewport.rs) per layout shifts their frames as you scroll and moves off-screen windows out of view.
 
-Each node has a `size: f32` (weight) and each parent tracks a `total: f32` (sum of children's weights). A node's proportion of available space is `size / parent.total`. Container kinds determine how space is distributed: `Horizontal` (left to right), `Vertical` (top to bottom), `Tabbed` (overlapping, horizontal indicator bar), and `Stacked` (overlapping, vertical indicator bar).
-
-Layout calculation is performed by a `Visitor` that walks the tree recursively, distributing available space proportionally and emitting `(WindowId, CGRect)` pairs for each leaf.
-
-### Layout mapping
-
-`SpaceLayoutMapping` keeps a separate layout per screen size for each space, with copy-on-write semantics. `prepare_modify()` clones the layout only when modifying one that is shared across screen sizes. Layouts are only saved for the current screen size when they are explicitly modified by the end user. Reference counting drives garbage collection of unreferenced layouts.
+When focus moves, the centering setting determines how far to scroll. If focus moves again mid-animation, the spring keeps its current position and velocity as it changes targets. The Reactor schedules scroll ticks while an animation is active and stops when no viewport is animating. Dragging inside a window can swap it with another window; dragging its edge starts the app's own resize.
 
 ## Configuration
 
-Configuration uses a layered merge system:
+[`Config::load`](src/config.rs) merges user settings over the defaults embedded from [`glide.default.toml`](glide.default.toml) and validates the result. Unless given an explicit path, it checks `~/.config/glide/glide.toml` first, then `~/.glide.toml`.
 
-1. **Defaults** are embedded at compile time from `glide.default.toml`.
-2. **User config** is loaded from `~/.config/glide/glide.toml` or `~/.glide.toml`.
-3. The user config is merged over defaults, and the result is validated.
+Define defaults once in `glide.default.toml`. When a config type needs `Default`, delegate to `Config::default()` so tests, first run, and saved-state deserialization agree. Pass `Arc<Config>` at construction, clone the `Arc` to share it, avoid deriving `Clone` on `Config`, and supply defaults in test helpers.
 
-A `partial_config!` macro generates a "partial" version of each config struct where all fields are `Option<T>`. This enables merging: `merge(low, high)` takes `high` when present and falls back to `low`. Validation then ensures all required fields are present and values are in range.
+The Reactor receives updated config through a `ConfigChanged` event. Treat settings that initialize user state as defaults: reloading config shouldn't reset interactive changes like resized windows.
 
-Config is wrapped in `Arc<Config>` and flows to all actors at startup. Pass `Arc<Config>` in at construction (clone the `Arc` rather than deriving `Clone` on `Config`, and supply defaults via test helpers). Config changes propagate via `ConfigChanged` events.
+## External inputs
 
-Defaults should come from `glide.default.toml`, not handwritten `Default` implementations with duplicated literal values. When a config type needs `Default`, it should delegate to `Config::default()` so code paths like tests, first run, and saved-state deserialization stay aligned with the embedded defaults.
+Validate external inputs before they reach the model – for example, clamp the visible column count and filter invalid width presets in config. Bound loops whose iteration counts depend on external values even after validation, since arithmetic deriving a count can still go wrong – one scroll event can move the selection only a limited number of steps.
+
+Check degenerate geometry too: a window narrower than twice the resize threshold can have the pointer near both edges at once.
 
 ## Testing
 
-### Pure model tests
+For a layout calculation, exercise the model directly with a concrete config. For a sequence of events, the [`Apps` harness](src/actor/reactor/testing.rs) turns Reactor requests into simulated app responses, letting you inspect one batch or run until no requests remain.
 
-The model layer's determinism makes it straightforward to test. Layout tree tests construct a tree, perform operations, and verify layout with a concrete `Config`. Prefer `Scene` relation assertions (`left_of`, `same_size_as`, etc.) and `expect-test` snapshots (see [CONTRIBUTING.md](CONTRIBUTING.md)); assert exact pixel frames only when pixels themselves are the point. No mocking or timing is needed.
+When the order in which apps and macOS respond matters, use the [system simulator](src/testing/sim.rs). It runs app actors and `WindowServer` on separate threads against a simulated macOS with a [fake Accessibility API](src/sys/ax.rs), controlling the clock and choosing which process handles the next message so we can reproduce races like clicking another window mid-raise.
 
-### Reactor integration tests
+[Replay](src/actor/reactor/replay.rs) starts a fresh Reactor with the recorded config and layout and feeds it the recorded events. Replay reads the clock anew for each event and skips the live animation and raise tasks; use the simulator to test how a raise times out. In tests, a Reactor with a temporary recording replays it on drop unless the thread is panicking to catch replay errors and crashes; verifying behavioral equivalence requires explicit assertions.
 
-The `Apps` test harness simulates app thread responses. `simulate_events()` processes requests and generates response events. `simulate_until_quiet()` runs until no more requests are produced. This makes reactor tests self-contained.
-
-### System simulator
-
-`src/testing/sim/` models independent macOS processes (`App` and `WindowServer` on their own threads) with a library-shaped fake AX layer (`src/sys/ax.rs` + `ax/fake.rs`) and deterministic scheduling to exercise OS/actor interleavings and raise/focus races without touching the live desktop.
-
-### Record and replay
-
-Events flowing through the Reactor can be recorded to RON files and replayed through a fresh Reactor for debugging. Reactor tests attach a temporary recording whose `Drop` replays it (when not unwinding) to catch replay errors and crashes; verifying behavioral equivalence requires explicit assertions. See [CONTRIBUTING.md](CONTRIBUTING.md) for usage details.
-
-## Binaries
-
-- `glide_server` (`src/bin/glide_server.rs`): Main window manager process (default `cargo run` target).
-- `glide` (`src/bin/glide.rs`): CLI client communicating via `CFMessagePort` IPC.
-
-## Design principles
-
-These principles are not always perfectly upheld, but they guide how the codebase is meant to evolve.
-
-### Keep the model pure
-
-The model layer should have no side effects. It should not read the clock, perform I/O, or depend on actor-layer types. When time is needed, pass `Instant` as a parameter. When identifiers are needed, prefer generic type parameters over concrete actor types.
-
-### Validate at the boundary
-
-Configuration values and external inputs should be validated before they reach the model layer. Clamp and filter config values in `validated()`, and add defense-in-depth caps where iteration counts depend on external input.
-
-### Config reload should preserve user state
-
-When configuration is hot-reloaded, only default or unmodified values should be updated. If the user has interactively resized something, reloading config should not reset it. The general principle: treat config as initial defaults, not authoritative state.
-
-### Bound external inputs defensively
-
-Even after validation, code that iterates based on external values should have caps. This is defense-in-depth: validation catches expected bad input, caps catch unexpected arithmetic.
-
-When computing resize edges, drag thresholds, or hit testing, consider degenerate geometry. A window narrower than twice the resize threshold can have overlapping left and right edges.
+The contributor guide shows how to [check a layout](CONTRIBUTING.md#layout-assertions-and-snapshots) and [record a trace](CONTRIBUTING.md#record-and-replay).
 
 ## Log levels and panics
 
-Logging decisions depend on whether a condition is expected as part of normal operation:
+Ask whether you would expect a condition in normal use:
 
-- **Panic**: If this happens, it is a bug. Panics should be reserved for fundamental assumptions being violated that can't easily be recovered from.
-- **Error**: An unexpected condition that might represent a bug, but that we can recover from, possibly with some misbehavior localized in a particular area, application, or time period. Eventually we should report these to the user so they can file a bug.
-- **Warn**: Unexpected behavior or expected but "extreme" condition that could lead to misbehavior. Examples: An application that is normally responsive becoming unresponsive or a timeout firing. Warning logs add clues about why the window manager is behaving as it is. Logs that fire often or on common macOS installations should be downgraded.
-- **Info**: Notable expected events that can assist in debugging the behavior of the window manager on a person's system. This includes apps being excluded from window tracking based on heuristics. Info logs help developers and users understand what the system is doing without implying a problem.
-- **Debug**: Implementation details and fine-grained state changes useful for debugging the internals of Glide and understanding event flow.
-
-## Scroll layout
-
-The scroll layout is an alternative to the default tree layout, inspired by niri and PaperWM. Instead of subdividing the screen into tiles, columns extend in a horizontal strip and the user scrolls a viewport across them.
-
-The tree supports two layout modes, selected per-space:
-
-- **Tree** – traditional tiling with horizontal/vertical splitting (i3-style)
-- **Scroll** – scrollable column layout
-
-Both modes share the same tree structure, weight-based sizing, and selection model. The scroll mode adds a `ViewportState` per layout and routes additional events (scroll wheel, interactive resize/move) through the LayoutManager.
-
-### Viewport and animation
-
-`ViewportState` manages the horizontal scroll offset. It is either static or animating via a `SpringAnimation`. The spring uses a classical damped model with configurable response time and damping fraction (default: critically damped). `retarget()` preserves continuity of position and velocity when the target changes mid-animation, so rapid focus changes feel fluid rather than jerky.
-
-Three centering modes control when the viewport scrolls to keep the focused column visible: `Always`, `OnOverflow`, and `Never`.
-
-After layout calculation, `apply_viewport_to_frames` offsets window positions by the scroll offset and hides off-screen windows by moving them out of view. This function is generic over the window identifier type to keep the model layer free of actor-layer dependencies.
-
-The Reactor drives animation with a timer that fires only when a scroll animation is active.
-
-### Interactive resize and move
-
-The LayoutManager handles interactive resize and move via mouse drag. `detect_edges` determines which edges of the focused window are near the cursor and sets the drag mode. Interactive resize works by converting pixel deltas into weight adjustments on the layout tree.
+- **Panic** – If this happens, it is a bug. Panic when a fundamental assumption fails and we can't easily recover.
+- **Error** – Something unexpected happened, possibly a bug, that we can recover from (perhaps with localized misbehavior in one app). Eventually we should report these to the user so they can file a bug.
+- **Warn** – Something unexpected or extreme that could explain misbehavior, such as a normally responsive app timing out. Downgrade logs that fire often or on common macOS installations.
+- **Info** – Notable expected events that help explain what Glide is doing on someone's system, like excluding an app from window tracking.
+- **Debug** – Fine-grained state changes and implementation details that help you follow events through Glide.
