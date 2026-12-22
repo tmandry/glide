@@ -150,6 +150,8 @@ pub enum Event {
 
     // TODO: Consider replacing with WindowsOnScreenUpdated.
     WindowBecameVisible(WindowId),
+    WindowMinimized(WindowId),
+    WindowRestored(WindowId),
     WindowDestroyed(WindowId),
     WindowTitleChanged(
         WindowId,
@@ -682,6 +684,26 @@ impl Reactor {
             Event::WindowBecameVisible(wid) => {
                 self.add_window_if_untracked(wid, &mut animation_focus_wids);
             }
+            // Skip layout updates while Mission Control is open; the layout
+            // reconciles when Mission Control closes.
+            Event::WindowMinimized(wid) if !self.expose_active => {
+                self.send_layout_event(LayoutEvent::WindowMinimized(wid));
+            }
+            Event::WindowRestored(wid) if !self.expose_active => {
+                // If restoring switched spaces, the window has no layout space
+                // yet; WindowsOnScreenUpdated restores it once the space arrives.
+                if let Some(space) = self.layout_space_for_window(wid)
+                    && let Some(info) = self.layout_window_info(wid)
+                {
+                    let spaces: Vec<_> =
+                        self.screens.iter().flat_map(|screen| screen.space).collect();
+                    self.send_layout_event(LayoutEvent::WindowRestored(space, wid, info));
+                    if self.main_window() == Some(wid) {
+                        self.focus_main_window(spaces, wid);
+                    }
+                }
+            }
+            Event::WindowMinimized(..) | Event::WindowRestored(..) => {}
             Event::WindowDestroyed(wid) => {
                 if self.resizing_window == Some(wid) {
                     self.resizing_window = None;
