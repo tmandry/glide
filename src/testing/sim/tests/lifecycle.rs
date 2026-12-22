@@ -113,7 +113,6 @@ fn glide_starts_before_macos_has_caught_up() {
 }
 
 #[test]
-#[ignore = "window opened before desktop switch is not re-tiled after WindowServer places it"]
 fn window_opened_during_a_desktop_switch_is_tiled() {
     Schedule::each(|schedule| {
         let TwoDesktops { mut sim, a, .. } = TwoDesktops::new(schedule);
