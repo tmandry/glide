@@ -1,0 +1,22 @@
+[package]
+name = "probes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+accessibility = { version = "0.4.0", git = "https://github.com/tmandry/accessibility", branch = "objc2-migration" }
+accessibility-sys = { version = "0.3.0", git = "https://github.com/tmandry/accessibility", branch = "objc2-migration" }
+glide-wm = { path = "../.." }
+objc2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSApplication",
+    "NSGraphics",
+    "NSResponder",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSArray",
+    "NSString",
+    "NSValue",
+] }
