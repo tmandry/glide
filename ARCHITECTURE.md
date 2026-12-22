@@ -95,7 +95,7 @@ The Reactor produces a cleaned up stream of events for the LayoutManager, which 
 
 #### Transaction-based consistency between Reactor and App threads
 
-Each window has a `TransactionId` that tracks the last write. When the Reactor sends a frame update, it increments the transaction. Events from app threads carry the last transaction the app saw. Stale reads – events that arrived before the app processed our last write – and frames marked as responses to our own writes are ignored, preventing feedback loops caused by accessibility API delays. When a frame report indicates the mouse button is up, the Reactor also resumes writing to a window the user was resizing.
+Each window has a `TransactionId` that tracks the last write. When the Reactor sends a frame update, it increments the transaction. Events from app threads carry the last transaction the app saw. Stale reads – events that arrived before the app processed our last write – and frames marked as responses to our own writes are ignored, preventing feedback loops caused by accessibility API delays.
 
 ### LayoutManager
 
@@ -117,9 +117,7 @@ The `LayoutTree` is the central data structure. It wraps a generic `Tree<Compone
 
 The underlying tree is backed by a single `SlotMap<NodeId, Node>` using slotmap indices with parent, child, and sibling links. This gives O(1) access, stable identifiers across mutations, and lets multiple components store parallel per-node data in `SecondaryMap<NodeId, _>`.
 
-The tree uses an **observer pattern**: structural mutations fire lifecycle callbacks that each component handles independently. This avoids coupling between the sizing, selection, and window systems. A moved subtree keeps its node IDs and window mappings; if selection should follow it, update the selected path under the new parent.
-
-When a child is removed and its parent becomes empty or has a single child, the observer automatically removes the empty parent or promotes the sole child, chain-reacting up the tree. Roots are an exception: an empty root resets, a sole leaf does not replace a root, and a scroll root stays even with one column.
+The tree uses an **observer pattern**: structural mutations fire lifecycle callbacks that each component handles independently. This avoids coupling between the sizing, selection, and window systems.
 
 **Ownership model.** `OwnedNode` is an RAII type that panics on drop if not explicitly removed, preventing accidental resource leaks. `UnattachedNode`, `DetachedNode`, and `ReattachedNode` use typestate to enforce the correct sequence of tree operations at compile time.
 
@@ -143,7 +141,7 @@ Configuration uses a layered merge system:
 
 A `PartialConfig` derive generates a partial counterpart of each config struct whose fields are `Option<T>`. Merging takes the higher-priority value when present and falls back to the lower one, and validation then ensures required fields are present and values are in range.
 
-Config is wrapped in `Arc<Config>` and passed to actors at startup – clone the `Arc` to share it rather than deriving `Clone` on `Config`. Config changes propagate via `ConfigChanged` events.
+Config is wrapped in `Arc<Config>` and flows to all actors at startup. Config changes propagate via `ConfigChanged` events.
 
 Define defaults once in `glide.default.toml`. When a config type needs `Default`, delegate to `Config::default()` so code paths like tests, first run, and saved-state deserialization stay aligned with the embedded defaults.
 
