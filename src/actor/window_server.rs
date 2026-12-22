@@ -17,7 +17,7 @@ use crate::sys::event::MouseState;
 use crate::sys::screen::{NSScreenInfo, ScreenCache, ScreenInfo, SpaceId};
 use crate::sys::window_server::{
     self as sys_ws, SkylightConnection, SkylightNotifier, WindowId, WindowServerId,
-    WindowsOnScreen, kCGSWindowIsTerminated,
+    WindowsOnScreen, kCGSWindowIsTerminated, kCGSWindowIsVisible,
 };
 
 /// CGWindowLevel values for windows we care about. Everything else (e.g.
@@ -91,6 +91,10 @@ pub enum Event {
     /// All reactor events go through us so they reach the reactor in the
     /// correct order with respect to the other events above.
     ReactorEvent(reactor::Event),
+    /// Sent by SkylightWatcher after subscribing to notifications for `wsid`.
+    SkylightWindowTracked(WindowServerId, WindowId),
+    /// Sent by SkylightWatcher when SkyLight reports `wsid` became visible.
+    SkylightWindowVisible(WindowServerId, WindowId),
     /// Sent by SpaceManager when it needs a fresh window list (e.g. after
     /// toggling a space or exiting expose).
     RequestSpaceRefresh,
@@ -147,7 +151,8 @@ impl WindowServer {
             }
             Event::WindowCreated(wid, info, mouse_state) => {
                 let pid = wid.pid;
-                let server_info = info.sys_id.and_then(|wsid| self.get_window(wsid));
+                let sys_id = info.sys_id;
+                let server_info = sys_id.and_then(|wsid| self.get_window(wsid));
                 self.send_reactor_event(reactor::Event::WindowCreated(
                     wid,
                     info,
@@ -156,6 +161,20 @@ impl WindowServer {
                 ));
                 self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
+            }
+            Event::SkylightWindowTracked(wsid, wid) => {
+                if !self.is_visible(wsid) {
+                    self.send_windows_on_screen_if_changed(Some(wid.pid));
+                }
+                if self.is_visible(wsid) {
+                    self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
+                }
+            }
+            Event::SkylightWindowVisible(wsid, wid) => {
+                self.send_windows_on_screen_if_changed(Some(wid.pid));
+                if self.is_visible(wsid) {
+                    self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
+                }
             }
             Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
                 self.send_windows_on_screen_if_changed(Some(pid));
@@ -335,6 +354,10 @@ impl WindowServer {
         })
     }
 
+    fn is_visible(&self, wsid: WindowServerId) -> bool {
+        self.visible_windows.iter().any(|&(id, _)| id == wsid)
+    }
+
     fn send_reactor_event(&self, event: reactor::Event) {
         self.sm_tx.send(space_manager::Event::ReactorEvent(event));
     }
@@ -352,7 +375,8 @@ struct SkylightWatcherState {
     connection: SkylightConnection,
     notifiers: Vec<SkylightNotifier>,
     weak_self: Weak<RefCell<Self>>,
-    /// Registered windows (for SkyLight destruction tracking).
+    ws_tx: Sender,
+    /// Registered windows (for SkyLight destruction and visibility tracking).
     registered_windows: HashMap<WindowServerId, (WindowId, AppThreadHandle)>,
 }
 
@@ -367,13 +391,14 @@ pub type SkylightSender = actor::Sender<SkylightRequest>;
 pub type SkylightReceiver = actor::Receiver<SkylightRequest>;
 
 impl SkylightWatcher {
-    pub fn new(mtm: MainThreadMarker) -> Self {
+    pub fn new(mtm: MainThreadMarker, ws_tx: Sender) -> Self {
         Self(Rc::new_cyclic(
             |weak_self: &Weak<RefCell<SkylightWatcherState>>| {
                 let mut state = SkylightWatcherState {
                     connection: SkylightConnection::new(mtm),
                     notifiers: vec![],
                     weak_self: weak_self.clone(),
+                    ws_tx,
                     registered_windows: HashMap::default(),
                 };
                 state.register_callbacks();
@@ -396,6 +421,7 @@ impl SkylightWatcherState {
         self.register_callback(kCGSWindowIsTerminated, |this, wsid| {
             this.on_window_destroyed(wsid)
         });
+        self.register_callback(kCGSWindowIsVisible, |this, wsid| this.on_window_visible(wsid));
     }
 
     fn register_callback(&mut self, event: u32, callback: fn(&mut Self, WindowServerId)) {
@@ -428,8 +454,18 @@ impl SkylightWatcherState {
                 if let Err(e) = self.connection.add_window(wsid) {
                     warn!("Failed to update SkylightConnection window list: {e:?}");
                 }
+                // Check once in case the window became visible before we
+                // subscribed to notifications for it.
+                self.ws_tx.send(Event::SkylightWindowTracked(wsid, wid));
             }
         }
+    }
+
+    fn on_window_visible(&mut self, wsid: WindowServerId) {
+        let Some(&(wid, _)) = self.registered_windows.get(&wsid) else {
+            return;
+        };
+        self.ws_tx.send(Event::SkylightWindowVisible(wsid, wid));
     }
 
     fn on_window_destroyed(&mut self, wsid: WindowServerId) {
@@ -699,6 +735,58 @@ mod tests {
                     if info.id == wsid(5) && info.spaces == vec![SpaceId::new(2)]
             )),
             "{reactor_events:?}"
+        );
+    }
+
+    #[test]
+    fn skylight_window_visible_announces_newly_placed_window() {
+        set_mock_windows(vec![]);
+        set_mock_lookup_windows(vec![]);
+
+        let mut h = TestHarness::new();
+        let wid = WindowId::new(1, 7);
+
+        // Once the window server places the window, SkylightWindowVisible
+        // refreshes visibility and emits WindowBecameVisible.
+        set_mock_windows(vec![make_window(7, LAYER_NORMAL)]);
+        h.on_event(Event::SkylightWindowVisible(wsid(7), wid));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 1);
+        assert!(
+            reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(w) if *w == wid))
+        );
+
+        // SkylightWindowTracked skips a redundant window-server query when
+        // the window is already visible, while still announcing it in case
+        // another event refreshed visible_windows before TrackWindow ran.
+        h.on_event(Event::SkylightWindowTracked(wsid(7), wid));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 0);
+        assert!(
+            reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(w) if *w == wid))
+        );
+    }
+
+    #[test]
+    fn skylight_window_tracked_recovers_window_visible_before_subscription() {
+        set_mock_windows(vec![make_window(8, LAYER_NORMAL)]);
+
+        let mut h = TestHarness::new();
+        let wid = WindowId::new(1, 8);
+        h.on_event(Event::SkylightWindowTracked(wsid(8), wid));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 1);
+        assert!(
+            reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(w) if *w == wid))
         );
     }
 

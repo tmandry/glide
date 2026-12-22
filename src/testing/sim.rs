@@ -393,6 +393,7 @@ impl Sim {
                 Notification::Ax { pid, .. } => Actor::App(pid),
                 Notification::MissionControl(_) => Actor::Dock,
                 Notification::Workspace(_) => Actor::WmController,
+                Notification::SkylightVisible(_) => Actor::SkylightWatcher,
             };
             let message = glide::Message::Notification(n);
             self.inboxes.entry(actor).or_default().push_back(message);
