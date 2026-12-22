@@ -6,7 +6,7 @@ Thank you for helping make Glide better! We love to see new contributors join ou
 
 Contributions can take the form of bug reports, feature requests, documentation, or code.
 
-We try to keep the codebase accessible to new contributors so you can dive in freely. Help with this is welcome. If something is unclear to you but you figure it out, please open a pull request to make it clearer.
+We try to keep the codebase accessible to new contributors so you can dive in freely. Help with this is welcome. If something is unclear to you but you figure it out, please open a pull request to make it clearer. For an overview of the layers, actors, and design principles, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Most significant features should start as [issues] so we can discuss implementation strategy and track progress. However, small fixes can be submitted as pull requests directly.
 
@@ -22,13 +22,13 @@ If you aren't sure how to go about something it is generally best to start discu
 
 We believe *perfection is a process* and do not strive to get everything perfect in the first PR. However, we do prefer to keep the amount of code as small as reasonably possible. Features that are not ready for broad consumption can be kept behind an experimental config flag, which exempts them from normal stability standards.
 
-We prefer code changes that are tested, and may ask for tests before merging. Tests should be manually verified to fail before the behavior change and succeed after. At some layers of the stack (e.g. the system level, app actor, and UI) this is not currently feasible, and we substitute with manual verification and sharing logs or screen captures instead.
+We prefer code changes that are tested, and may ask for tests before merging. Tests should be manually verified to fail before the behavior change and succeed after. At some layers of the stack (e.g. the system level and UI) automated testing is not currently feasible, and we substitute with manual verification and sharing logs or screen captures instead.
 
 Tests must be deterministic. Avoid sleeping, polling until a deadline, or anything else that depends on timing, since those tests flake on slow or busy machines. Instead, give the test a way to wait for the work to finish (for example, by joining a background thread), or pass time in as a parameter.
 
 ## Product values and architecture
 
-* **Reliability.** This is the most important. The entire architecture is built around creating order from chaos. We don't introduce new sources of determinism, like timers, whenever possible.
+* **Reliability.** This is the most important. The entire architecture is built around creating order from chaos. We don't introduce new sources of nondeterminism, like timers, whenever possible.
 * **Performance.** We the people demand a slick experience.
 
 This combination leads to some architectural principles:
@@ -56,7 +56,7 @@ cd glide
 cargo test
 ```
 
-You must have [Rust](https://rustup.rs) and Xcode installed. Xcode can be installed via the Mac App Store.
+You must have [Rust](https://rustup.rs) and current Xcode Command Line Tools installed.
 
 Running from source is as easy as
 
@@ -122,17 +122,13 @@ See the [tracing_subscriber EnvFilter docs](https://docs.rs/tracing-subscriber/0
 
 ### Save and restore
 
-If you need to update Glide or restart it for any reason, exit with the
-`save_and_exit` key binding (default Alt+Shift+E). Then, when starting again,
-run it with the `--restore` flag:
+Glide saves your layout and enabled spaces as they change, and restores them automatically when you relaunch it in the same login session unless `auto_restore` is turned off. To restart cleanly after an update, exit with the `save_and_exit` key binding (default Alt+Shift+E). Pass `--restore` to override `auto_restore = false`, or to fall back to a legacy layout saved since boot:
 
 ```
 cargo run --release -- --restore
 ```
 
-Glide also saves its state as it changes. To keep a development build from
-overwriting your saved state, pass `--no-save` (implied by `--one`). It still
-restores your saved state unless you also pass `--no-restore`.
+To keep a development build from overwriting your saved state, pass `--no-save`. Running on just the starting space of the main display with `--one` implies `--no-save`. It still restores your saved state unless you also pass `--no-restore`.
 
 ### Building an app bundle
 
@@ -222,16 +218,17 @@ NodeId(20v11) Horizontal [size 0 total=2.3033333; fullscreen]
 2025-12-09 6:08:31.95879  INFO devtool request=EndWindowAnimation(WindowId { pid: 1582, idx: 89 })
 ```
 
-Note that the traces do not have a stable format, and may record personal details. If you share them, make sure to sanitize them for anything private and include the exact commit they were created with.
+Note that the traces do not have a stable format, and may record personal details. Keep them outside the repository so you don't accidentally commit them, sanitize them for anything private before sharing, and include the exact commit they were created with.
 
 ## Website development
 
-Most website and documentation changes can be made directly in markdown.
+Most website and documentation changes can be made directly in markdown under `site/src/content/docs/`. Edit `README.md` for Getting Started and `glide.default.toml` for the default config.
 
 To preview the website locally you must have [npm] installed. I recommend installing nvm (brew install nvm, follow directions to enable in your shell) and using that to install node and npm.
 
 ```
 $ cd site/
+$ npm install
 $ npm run dev
 ...
 
