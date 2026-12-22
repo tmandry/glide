@@ -128,6 +128,8 @@ pub enum Notification {
     MissionControl(bool),
     /// From the workspace notification center.
     Workspace(WorkspaceNotification),
+    /// SkyLight `kCGSWindowIsVisible` (815) for a tracked window.
+    SkylightVisible(WindowServerId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +233,8 @@ pub struct WindowServer {
     next_wsid: u32,
     /// Apps for which `Message::MakeKey` is silently ignored.
     ignores_make_key: BTreeSet<pid_t>,
+    /// Windows subscribed to SkyLight notifications via `TrackWindow`.
+    skylight_tracked: BTreeSet<WindowServerId>,
 }
 
 struct ServerWindow {
@@ -255,6 +259,7 @@ impl WindowServer {
             frontmost: None,
             next_wsid: 1,
             ignores_make_key: BTreeSet::new(),
+            skylight_tracked: BTreeSet::new(),
         }
     }
 
@@ -313,6 +318,11 @@ impl WindowServer {
 
     fn handle(&mut self, message: Message, out: &mut Outbox) {
         match message {
+            // On macOS, a separate process does not see a window on WindowServer
+            // immediately after `orderFront` – `kAXWindowCreatedNotification`
+            // arrives before WindowServer places it (see `crates/probes`
+            // `window_order_in`). Once placed, SkyLight posts
+            // `kCGSWindowIsVisible` (815) for tracked windows.
             Message::OrderIn(wsid, frame) => {
                 let desktop = self.current_desktop();
                 let Some(window) = self.windows.get_mut(&wsid) else {
@@ -322,10 +332,14 @@ impl WindowServer {
                 window.desktop = Some(desktop);
                 out.send(Process::App(window.pid), Message::WindowShown(wsid, true));
                 self.order.insert(0, wsid);
+                if self.skylight_tracked.contains(&wsid) {
+                    out.notify(Notification::SkylightVisible(wsid));
+                }
             }
             Message::DestroyWindow(wsid) => {
                 self.windows.remove(&wsid);
                 self.order.retain(|&w| w != wsid);
+                self.skylight_tracked.remove(&wsid);
             }
             Message::SetFrame(wsid, frame) => {
                 if let Some(window) = self.windows.get_mut(&wsid) {
@@ -369,6 +383,9 @@ impl WindowServer {
                     self.activate(pid, out);
                     if let Some(index) = self.desktops.iter().position(|&d| Some(d) == desktop) {
                         self.show_desktop(index, out);
+                    }
+                    if self.skylight_tracked.contains(&wsid) {
+                        out.notify(Notification::SkylightVisible(wsid));
                     }
                 }
             }
@@ -564,6 +581,10 @@ impl App {
     /// Open a new window and make it the app's main window. If `main_first` is
     /// true, send `kAXMainWindowChangedNotification` before
     /// `kAXWindowCreatedNotification`.
+    ///
+    /// Mirrors macOS: accessibility exposes the window while
+    /// `Message::OrderIn` becomes visible to other processes on WindowServer
+    /// asynchronously (see `crates/probes` `window_order_in two-process`).
     fn open_window(
         &mut self,
         id: WindowServerId,
@@ -841,6 +862,11 @@ impl Mac {
     }
 
     // What the user does.
+
+    /// Subscribe `wsid` to SkyLight notifications, as `SkylightConnection::add_window` does.
+    pub fn track_skylight_window(&mut self, wsid: WindowServerId) {
+        self.window_server.skylight_tracked.insert(wsid);
+    }
 
     /// Launch an app and make it frontmost.
     pub fn launch_app(&mut self, name: &str) -> pid_t {
