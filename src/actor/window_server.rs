@@ -160,7 +160,11 @@ impl WindowServer {
                     server_info,
                 ));
                 self.send_windows_on_screen_if_changed(Some(pid));
-                self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
+                // Wait for SkyLight visibility before telling the reactor about
+                // a window the window server has not placed yet.
+                if sys_id.is_none_or(|wsid| self.is_visible(wsid)) {
+                    self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
+                }
             }
             Event::SkylightWindowTracked(wsid, wid) => {
                 if !self.is_visible(wsid) {
@@ -736,15 +740,38 @@ mod tests {
             )),
             "{reactor_events:?}"
         );
+        assert!(
+            !reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(_))),
+            "{reactor_events:?}"
+        );
     }
 
     #[test]
-    fn skylight_window_visible_announces_newly_placed_window() {
+    fn unplaced_window_waits_for_skylight_visibility() {
         set_mock_windows(vec![]);
         set_mock_lookup_windows(vec![]);
 
         let mut h = TestHarness::new();
         let wid = WindowId::new(1, 7);
+        let info = WindowInfo {
+            is_standard: true,
+            title: String::new().into(),
+            frame: CGRect::ZERO,
+            sys_id: Some(wsid(7)),
+            is_resizable: true,
+            ax_role: "AXWindow".into(),
+            ax_subrole: None,
+        };
+        h.on_event(Event::WindowCreated(wid, info, MouseState::Up));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        assert!(
+            !reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(_)))
+        );
 
         // Once the window server places the window, SkylightWindowVisible
         // refreshes visibility and emits WindowBecameVisible.
@@ -763,6 +790,46 @@ mod tests {
         // the window is already visible, while still announcing it in case
         // another event refreshed visible_windows before TrackWindow ran.
         h.on_event(Event::SkylightWindowTracked(wsid(7), wid));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 0);
+        assert!(
+            reactor_events
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(w) if *w == wid))
+        );
+    }
+
+    #[test]
+    fn skylight_window_tracked_announces_window_made_visible_by_unrelated_refresh() {
+        set_mock_windows(vec![]);
+        set_mock_lookup_windows(vec![]);
+
+        let mut h = TestHarness::new();
+        let wid = WindowId::new(1, 9);
+        let info = WindowInfo {
+            is_standard: true,
+            title: String::new().into(),
+            frame: CGRect::ZERO,
+            sys_id: Some(wsid(9)),
+            is_resizable: true,
+            ax_role: "AXWindow".into(),
+            ax_subrole: None,
+        };
+        h.on_event(Event::WindowCreated(wid, info, MouseState::Up));
+        assert!(
+            !find_reactor_events(&h.drain_sm())
+                .iter()
+                .any(|e| matches!(e, reactor::Event::WindowBecameVisible(_)))
+        );
+
+        // An unrelated event refreshes visible_windows to include wsid(9).
+        set_mock_windows(vec![make_window(9, LAYER_NORMAL)]);
+        h.on_event(Event::ApplicationMainWindowChanged(1, Some(wid), Quiet::No));
+        h.drain_sm();
+
+        // SkylightWindowTracked must still emit WindowBecameVisible.
+        h.on_event(Event::SkylightWindowTracked(wsid(9), wid));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 0);
