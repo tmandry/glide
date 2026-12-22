@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.20](https://github.com/tmandry/glide/compare/v0.2.19...v0.2.20) (2026-12-22)
+
+
+### Bug Fixes
+
+* Restore selection when a raise is cancelled before app activation ([f6838c5](https://github.com/tmandry/glide/commit/f6838c5a50ab4efa00a84259afdd4badf0fb7fb8))
+
+
+### Documentation
+
+* Preserve original voice in ARCHITECTURE.md and CONTRIBUTING.md ([d15569c](https://github.com/tmandry/glide/commit/d15569ce94e9b775bf20ce37b4dc709aa4805a16))
+* Refine ARCHITECTURE.md, CONTRIBUTING.md, and agents.md ([dba8642](https://github.com/tmandry/glide/commit/dba8642863773fcfd3fa12f44f94dd85d57f4347))
+* Trim off-topic and redundant details in ARCHITECTURE.md ([eb04851](https://github.com/tmandry/glide/commit/eb048517c27025133cd90f5601d0a430f890e1b7))
+* Update ARCHITECTURE.md, CONTRIBUTING.md, and agents.md ([f7b6055](https://github.com/tmandry/glide/commit/f7b6055e57d46dce701435be24010c366ed3968c))
+
 ## [0.2.19](https://github.com/tmandry/glide/compare/v0.2.18...v0.2.19) (2026-12-09)
 
 This release adds left/right modifier key bindings, a menu bar warning when
