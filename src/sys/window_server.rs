@@ -710,6 +710,13 @@ pub const kCGSWindowIsTerminated: u32 = 804;
 #[expect(non_upper_case_globals)]
 pub const kCGSWindowCreated: u32 = 811;
 
+/// Sent when a tracked window becomes visible in the window server.
+///
+/// Requires requesting notifications for the window with
+/// [`SkylightConnection::add_window`].
+#[expect(non_upper_case_globals)]
+pub const kCGSWindowIsVisible: u32 = 815;
+
 /// This must be called to allow hiding the mouse from a background application.
 ///
 /// It relies on a private API, so not guaranteed to continue working, but it is

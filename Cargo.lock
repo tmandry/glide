@@ -1228,6 +1228,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "probes"
+version = "0.0.0"
+dependencies = [
+ "accessibility",
+ "accessibility-sys",
+ "glide-wm",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
