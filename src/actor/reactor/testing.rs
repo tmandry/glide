@@ -63,6 +63,11 @@ impl Reactor {
         self.raise_manager_tx = tx;
     }
 
+    /// Send mouse requests to `tx`.
+    pub fn set_mouse_sender(&mut self, tx: crate::actor::mouse::Sender) {
+        self.mouse_tx = Some(tx);
+    }
+
     /// Return the window selected in the layout of `space`.
     pub fn selected_window(&mut self, space: SpaceId) -> Option<WindowId> {
         self.layout.selected_window(space)
