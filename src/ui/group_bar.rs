@@ -166,10 +166,6 @@ impl LabelLayout {
     }
 }
 
-fn shows_labels(config: &GroupBarsExperimental) -> bool {
-    config.show_titles || config.show_icons
-}
-
 /// Moves a segment's frame by `offset` along its bar.
 fn offset_along(mut frame: CGRect, group_kind: GroupKind, offset: f64) -> CGRect {
     match group_kind {
@@ -318,7 +314,7 @@ objc2::define_class!(
             };
             // The button only shows on the hovered tab.
             let on_close_button = state.hovered_index == Some(segment_index)
-                && shows_labels(&state.experimental)
+                && state.experimental.shows_labels()
                 && Self::close_button_frame(group_data, bounds, segment_index)
                     .is_some_and(|frame| frame.contains(location));
             let callback = if on_close_button {
@@ -528,7 +524,7 @@ impl ClickableIndicatorView {
                 .as_ref()
                 .zip(state.hovered_index)
                 .filter(|(group_data, index)| {
-                    shows_labels(&state.experimental)
+                    state.experimental.shows_labels()
                         && *index < group_data.total_count
                         && !state.is_dragging()
                 });
@@ -876,7 +872,7 @@ impl ClickableIndicatorView {
         let mut state = self.ivars().borrow_mut();
         let show_titles = state.experimental.show_titles;
         let show_icons = state.experimental.show_icons;
-        let wanted = if shows_labels(&state.experimental) {
+        let wanted = if state.experimental.shows_labels() {
             group_data.tabs.len().min(group_data.total_count)
         } else {
             0
