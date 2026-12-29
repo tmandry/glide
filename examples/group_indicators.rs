@@ -239,6 +239,7 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
             let tab = group_data.tabs.remove(from);
             group_data.tabs.insert(to, tab);
             group_data.selected_index = to;
+            indicator.cancel_drag();
             indicator.update(group_data);
         }));
         content_view.addSubview(indicator_rc.borrow().view());

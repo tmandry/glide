@@ -13,10 +13,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send};
+use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
@@ -90,6 +91,40 @@ struct TabDrag {
     start: f64,
     /// How far the tab has been dragged, once past the threshold.
     offset: Option<f64>,
+    /// The tab whose place the dragged tab takes if it is dropped now.
+    target: usize,
+    /// When the tab was dropped on `target`. The bar keeps showing it there
+    /// until the group's new order arrives.
+    dropped: Option<Instant>,
+}
+
+/// How long a dropped tab waits for the group's new order before it goes back
+/// to its old place.
+const DROP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How far the tab at `index` is displaced along the bar while the tab at
+/// `from` is dragged by `offset` to take the place of the tab at `to`. The
+/// tabs it passes move over by `step`, the distance from one tab to the next.
+fn drag_displacement(index: usize, from: usize, to: usize, offset: f64, step: f64) -> f64 {
+    if index == from {
+        offset
+    } else if from < index && index <= to {
+        -step
+    } else if to <= index && index < from {
+        step
+    } else {
+        0.0
+    }
+}
+
+/// The distance along the bar from one tab to the next.
+fn tab_step(group_data: &GroupDisplayData, bounds: CGRect) -> f64 {
+    let count = group_data.total_count.max(1) as f64;
+    match group_data.group_kind {
+        GroupKind::Horizontal => bounds.size.width / count,
+        // The first tab is at the top, and y increases upward.
+        GroupKind::Vertical => -bounds.size.height / count,
+    }
 }
 
 const LABEL_PADDING: f64 = 8.0;
@@ -197,6 +232,8 @@ pub struct IndicatorState {
     /// The segment under the mouse.
     hovered_index: Option<usize>,
     drag: Option<TabDrag>,
+    /// The next update redraws the bar without animating.
+    snap_next_update: bool,
     click_callback: Option<SegmentClickCallback>,
     close_callback: Option<SegmentClickCallback>,
     move_callback: Option<TabMoveCallback>,
@@ -204,13 +241,24 @@ pub struct IndicatorState {
 
 impl IndicatorState {
     /// How far the tab at `index` is displaced by a drag.
-    fn drag_offset(&self, index: usize) -> f64 {
-        match &self.drag {
-            Some(TabDrag {
-                index: i, offset: Some(offset), ..
-            }) if *i == index => *offset,
+    fn drag_offset(&self, index: usize, bounds: CGRect) -> f64 {
+        match (&self.drag, &self.group_data) {
+            (
+                Some(TabDrag {
+                    index: from,
+                    offset: Some(offset),
+                    target,
+                    ..
+                }),
+                Some(group_data),
+            ) => drag_displacement(index, *from, *target, *offset, tab_step(group_data, bounds)),
             _ => 0.0,
         }
+    }
+
+    /// Whether the tab at `index` is the one being dragged.
+    fn is_dragged(&self, index: usize) -> bool {
+        self.is_dragging() && self.drag.as_ref().is_some_and(|drag| drag.index == index)
     }
 
     fn is_dragging(&self) -> bool {
@@ -303,6 +351,10 @@ objc2::define_class!(
             let location = self.convertPoint_fromView(event.locationInWindow(), None);
 
             let state = self.ivars().borrow();
+            // The tabs are drawn in an order the group doesn't have yet.
+            if state.drag.as_ref().is_some_and(|drag| drag.dropped.is_some()) {
+                return;
+            }
             let Some(group_data) = &state.group_data else { return };
             let bounds = self.bounds();
             let Some(segment_index) = Self::segment_at_point_static(
@@ -335,6 +387,8 @@ objc2::define_class!(
                     index: segment_index,
                     start,
                     offset: None,
+                    target: segment_index,
+                    dropped: None,
                 });
             }
             if let Some(callback) = callback {
@@ -345,40 +399,79 @@ objc2::define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let location = self.convertPoint_fromView(event.locationInWindow(), None);
-            {
+            let bounds = self.bounds();
+            let retargeted = {
                 let mut state = self.ivars().borrow_mut();
-                let along = match state.group_data.as_ref().map(|data| data.group_kind) {
-                    Some(GroupKind::Vertical) => location.y,
-                    _ => location.x,
+                let state = &mut *state;
+                let (Some(drag), Some(group_data)) = (&mut state.drag, &state.group_data) else {
+                    return;
                 };
-                let Some(drag) = &mut state.drag else { return };
+                if drag.dropped.is_some() {
+                    return;
+                }
+                let along = match group_data.group_kind {
+                    GroupKind::Horizontal => location.x,
+                    GroupKind::Vertical => location.y,
+                };
                 let offset = along - drag.start;
                 if drag.offset.is_none() && offset.abs() < DRAG_THRESHOLD {
                     return;
                 }
                 drag.offset = Some(offset);
-            }
-            // Track the mouse instead of animating toward it.
+                let target = Self::segment_along(location, group_data, &bounds);
+                std::mem::replace(&mut drag.target, target) != target
+            };
+            // The dragged tab tracks the mouse instead of animating toward it.
+            // The tabs it passes slide over when the drop target changes.
             CATransaction::begin();
-            CATransaction::setDisableActions(true);
+            CATransaction::setDisableActions(!retargeted);
             self.update_layers();
+            if retargeted {
+                self.stop_animating_dragged_tab();
+            }
             CATransaction::commit();
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let location = self.convertPoint_fromView(event.locationInWindow(), None);
+            let bounds = self.bounds();
             let mut state = self.ivars().borrow_mut();
-            let Some(drag) = state.drag.take() else { return };
-            let (Some(_), Some(group_data)) = (drag.offset, &state.group_data) else { return };
-            let to = Self::segment_along(location, group_data, &self.bounds());
-            let callback = state.move_callback.clone();
+            let state_ref = &mut *state;
+            let Some(drag) = &mut state_ref.drag else { return };
+            if drag.dropped.is_some() {
+                return;
+            }
+            let from = drag.index;
+            let (Some(_), Some(group_data)) = (drag.offset, &state_ref.group_data) else {
+                state_ref.drag = None;
+                return;
+            };
+            let to = Self::segment_along(location, group_data, &bounds);
+            let callback = state_ref.move_callback.clone().filter(|_| to != from);
+            if callback.is_some() {
+                // The tab settles into its new place.
+                let slots = to as f64 - from as f64;
+                drag.offset = Some(slots * tab_step(group_data, bounds));
+                drag.target = to;
+                drag.dropped = Some(Instant::now());
+            } else {
+                state_ref.drag = None;
+            }
             drop(state);
-            self.update_layers();
-            if to != drag.index
-                && let Some(callback) = callback
-            {
-                callback(drag.index, to);
+            if let Some(callback) = callback {
+                self.update_layers_without_animating();
+                let _: () = unsafe {
+                    msg_send![
+                        self,
+                        performSelector: sel!(dropTimedOut),
+                        withObject: None::<&AnyObject>,
+                        afterDelay: DROP_TIMEOUT.as_secs_f64(),
+                    ]
+                };
+                callback(from, to);
+            } else {
+                self.update_layers();
             }
         }
 
@@ -397,6 +490,22 @@ objc2::define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.set_hovered_index(None);
+        }
+
+        /// Puts a dropped tab back if the group's new order never arrived.
+        #[unsafe(method(dropTimedOut))]
+        fn drop_timed_out(&self) {
+            let mut state = self.ivars().borrow_mut();
+            let expired = state
+                .drag
+                .as_ref()
+                .and_then(|drag| drag.dropped)
+                .is_some_and(|at| at.elapsed() >= DROP_TIMEOUT);
+            if expired {
+                state.drag = None;
+                drop(state);
+                self.update_layers();
+            }
         }
     }
 );
@@ -475,6 +584,40 @@ fn corner_radius(config: &GroupBars, bounds: CGRect) -> f64 {
 }
 
 impl ClickableIndicatorView {
+    /// Redraws the bar with every tab in its place at once, ending any slide
+    /// still under way.
+    fn update_layers_without_animating(&self) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.update_layers();
+        let state = self.ivars().borrow();
+        for layers in &state.label_layers {
+            layers.icon.removeAllAnimations();
+            layers.title.removeAllAnimations();
+        }
+        if let Some(layer) = &state.selected_layer {
+            layer.removeAllAnimations();
+        }
+        drop(state);
+        CATransaction::commit();
+    }
+
+    /// Drops the animations of the dragged tab's layers, so that it keeps up
+    /// with the mouse.
+    fn stop_animating_dragged_tab(&self) {
+        let state = self.ivars().borrow();
+        let Some(drag) = &state.drag else { return };
+        if let Some(layers) = state.label_layers.get(drag.index) {
+            layers.icon.removeAllAnimations();
+            layers.title.removeAllAnimations();
+        }
+        let is_selected =
+            state.group_data.as_ref().is_some_and(|data| data.selected_index == drag.index);
+        if is_selected && let Some(layer) = &state.selected_layer {
+            layer.removeAllAnimations();
+        }
+    }
+
     /// Finds the hovered tab again from where the mouse is now, if a tab was
     /// hovered.
     fn refresh_hover(&self) {
@@ -621,6 +764,7 @@ impl GroupIndicatorNSView {
             click_callback: None,
             close_callback: None,
             drag: None,
+            snap_next_update: false,
             move_callback: None,
         };
         let view = ClickableIndicatorView::alloc(mtm).set_ivars(RefCell::new(state));
@@ -663,17 +807,22 @@ impl GroupIndicatorNSView {
     }
 
     pub fn update(&mut self, group_data: GroupDisplayData) {
-        let old_selected = {
-            let state = self.view.ivars().borrow();
-            if state.group_data.as_ref() == Some(&group_data) {
+        let (old_selected, snap) = {
+            let mut state = self.view.ivars().borrow_mut();
+            let snap = std::mem::take(&mut state.snap_next_update);
+            if !snap && state.group_data.as_ref() == Some(&group_data) {
                 return;
             }
-            state.group_data.as_ref().map(|d| d.selected_index)
+            (state.group_data.as_ref().map(|d| d.selected_index), snap)
         };
 
         self.view.ivars().borrow_mut().group_data = Some(group_data.clone());
         // The tabs may have shifted under a mouse that hasn't moved.
         self.view.refresh_hover();
+        if snap {
+            self.view.update_layers_without_animating();
+            return;
+        }
         self.view.update_layers();
 
         // Animate if selection changed
@@ -723,9 +872,17 @@ impl GroupIndicatorNSView {
         self.view.ivars().borrow_mut().move_callback = Some(callback);
     }
 
-    /// Ends a drag without moving the tab.
+    /// Ends a drag without moving the tab. Call this before updating the bar
+    /// with a new order of tabs.
     pub fn cancel_drag(&mut self) {
-        if self.view.ivars().borrow_mut().drag.take().is_some() {
+        let Some(drag) = self.view.ivars().borrow_mut().drag.take() else {
+            return;
+        };
+        if drag.dropped.is_some() {
+            // The bar already shows the tab where it was dropped, so the new
+            // order replaces it without the tabs sliding back first.
+            self.view.ivars().borrow_mut().snap_next_update = true;
+        } else {
             self.view.update_layers();
         }
     }
@@ -912,13 +1069,12 @@ impl ClickableIndicatorView {
 
         for (index, (layers, tab)) in state.label_layers.iter().zip(&group_data.tabs).enumerate() {
             let is_active = index == group_data.selected_index;
-            let offset = state.drag_offset(index);
             let segment = offset_along(
                 Self::calculate_segment_frame(group_data, bounds, index),
                 group_kind,
-                offset,
+                state.drag_offset(index, bounds),
             );
-            let z_position = if offset == 0.0 { 0.0 } else { 1.0 };
+            let z_position = if state.is_dragged(index) { 1.0 } else { 0.0 };
             layers.icon.setZPosition(z_position);
             layers.title.setZPosition(z_position);
             let layout = LabelLayout::new(group_kind, segment, side);
@@ -1097,7 +1253,7 @@ impl ClickableIndicatorView {
         let segment_frame = offset_along(
             Self::calculate_segment_frame(group_data, bounds, group_data.selected_index),
             group_data.group_kind,
-            self.ivars().borrow().drag_offset(group_data.selected_index),
+            self.ivars().borrow().drag_offset(group_data.selected_index, bounds),
         );
 
         selected_layer.setFrame(segment_frame);
@@ -1158,7 +1314,7 @@ impl ClickableIndicatorView {
         let to_frame = offset_along(
             Self::calculate_segment_frame(&group_data, bounds, to_index),
             group_data.group_kind,
-            self.ivars().borrow().drag_offset(to_index),
+            self.ivars().borrow().drag_offset(to_index, bounds),
         );
 
         selected_layer.setFrame(to_frame);
@@ -1168,6 +1324,34 @@ impl ClickableIndicatorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_a_tab_moves_the_tabs_it_passes() {
+        let displacements = |from, to, offset, step| {
+            (0..4)
+                .map(|index| drag_displacement(index, from, to, offset, step))
+                .collect::<Vec<_>>()
+        };
+        // Dragged toward the end, the tabs it passes move back by one.
+        assert_eq!(displacements(0, 2, 170.0, 100.0), [170.0, -100.0, -100.0, 0.0]);
+        // Dragged toward the start, they move forward by one.
+        assert_eq!(displacements(3, 1, -170.0, 100.0), [0.0, 100.0, 100.0, -170.0]);
+        // Still over its own place, only the dragged tab moves.
+        assert_eq!(displacements(1, 1, 20.0, 100.0), [0.0, 20.0, 0.0, 0.0]);
+
+        // On a vertical bar the next tab is further down, where y is lower.
+        let group = GroupDisplayData {
+            group_kind: GroupKind::Vertical,
+            total_count: 3,
+            selected_index: 0,
+            frame: CGRect::ZERO,
+            is_selected: true,
+            tabs: vec![],
+        };
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(24.0, 300.0));
+        assert_eq!(tab_step(&group, bounds), -100.0);
+        assert_eq!(displacements(0, 1, -120.0, -100.0), [-120.0, 100.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn narrow_tabs_have_no_close_button() {
