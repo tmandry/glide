@@ -250,9 +250,8 @@ group_bars.mouse = false
 # to close its window.
 group_bars.show_titles = false
 group_bars.show_icons = false
-# Bars are at least this thick when either kind of label is on, as a label
-# can't be read in a bar of the default thickness. A larger
-# settings.group_bars.thickness still applies.
+# Minimum thickness when tab titles or icons are enabled. A larger
+# settings.group_bars.thickness still takes precedence.
 group_bars.labeled_min_thickness = 24
 # Title colors of the selected tab and the other tabs.
 group_bars.text_color = "#1A1A1A"

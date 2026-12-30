@@ -84,27 +84,33 @@ pub type TabMoveCallback = Rc<dyn Fn(usize, usize)>;
 /// How far the mouse must move before a press on a tab becomes a drag.
 const DRAG_THRESHOLD: f64 = 8.0;
 
-/// A tab being pressed or dragged.
+/// State for a tab press, drag, or pending drop.
+///
+/// This view is a pure UI component that does not own the tab order. Dropping a
+/// tab notifies the owner via `move_callback` and optimistically holds the tab
+/// in its target slot (`dropped = Some(...)`) so it does not flash back to its
+/// old position while the owner applies the reorder asynchronously. Once the
+/// new order arrives, the owner calls `cancel_drag` and `update` to replace the
+/// display in place; if no reorder arrives within `DROP_TIMEOUT`, the view
+/// reverts to `group_data`.
 struct TabDrag {
     index: usize,
     /// Where along the bar the press began.
     start: f64,
     /// How far the tab has been dragged, once past the threshold.
     offset: Option<f64>,
-    /// The tab whose place the dragged tab takes if it is dropped now.
+    /// Target index where the dragged tab will land.
     target: usize,
-    /// When the tab was dropped on `target`. The bar keeps showing it there
-    /// until the group's new order arrives.
+    /// When the tab was dropped; `Some` while holding the optimistic order.
     dropped: Option<Instant>,
 }
 
-/// How long a dropped tab waits for the group's new order before it goes back
-/// to its old place.
+/// Time to hold a dropped tab in its target slot if `cancel_drag` is not
+/// called.
 const DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How far the tab at `index` is displaced along the bar while the tab at
-/// `from` is dragged by `offset` to take the place of the tab at `to`. The
-/// tabs it passes move over by `step`, the distance from one tab to the next.
+/// Compute the displacement of `index` while dragging `from` toward `to` by
+/// `offset`, shifting any passed tabs by `step`.
 fn drag_displacement(index: usize, from: usize, to: usize, offset: f64, step: f64) -> f64 {
     if index == from {
         offset
@@ -117,12 +123,12 @@ fn drag_displacement(index: usize, from: usize, to: usize, offset: f64, step: f6
     }
 }
 
-/// The distance along the bar from one tab to the next.
+/// Signed distance between adjacent tabs along the bar axis.
 fn tab_step(group_data: &GroupDisplayData, bounds: CGRect) -> f64 {
     let count = group_data.total_count.max(1) as f64;
     match group_data.group_kind {
         GroupKind::Horizontal => bounds.size.width / count,
-        // The first tab is at the top, and y increases upward.
+        // Tab 0 is at the top; AppKit y increases upward.
         GroupKind::Vertical => -bounds.size.height / count,
     }
 }
@@ -232,7 +238,7 @@ pub struct IndicatorState {
     /// The segment under the mouse.
     hovered_index: Option<usize>,
     drag: Option<TabDrag>,
-    /// The next update redraws the bar without animating.
+    /// Skip animations on the next `update` call.
     snap_next_update: bool,
     click_callback: Option<SegmentClickCallback>,
     close_callback: Option<SegmentClickCallback>,
@@ -240,7 +246,7 @@ pub struct IndicatorState {
 }
 
 impl IndicatorState {
-    /// How far the tab at `index` is displaced by a drag.
+    /// Drag displacement for the tab at `index`.
     fn drag_offset(&self, index: usize, bounds: CGRect) -> f64 {
         match (&self.drag, &self.group_data) {
             (
@@ -256,7 +262,6 @@ impl IndicatorState {
         }
     }
 
-    /// Whether the tab at `index` is the one being dragged.
     fn is_dragged(&self, index: usize) -> bool {
         self.is_dragging() && self.drag.as_ref().is_some_and(|drag| drag.index == index)
     }
@@ -351,7 +356,8 @@ objc2::define_class!(
             let location = self.convertPoint_fromView(event.locationInWindow(), None);
 
             let state = self.ivars().borrow();
-            // The tabs are drawn in an order the group doesn't have yet.
+            // Ignore clicks while a drop is pending; visual tab order may not
+            // match `group_data` yet.
             if state.drag.as_ref().is_some_and(|drag| drag.dropped.is_some()) {
                 return;
             }
@@ -421,8 +427,9 @@ objc2::define_class!(
                 let target = Self::segment_along(location, group_data, &bounds);
                 std::mem::replace(&mut drag.target, target) != target
             };
-            // The dragged tab tracks the mouse instead of animating toward it.
-            // The tabs it passes slide over when the drop target changes.
+            // Enable implicit animations only when the drop target changes so
+            // neighboring tabs slide aside, then strip animations from the
+            // dragged tab so it tracks the cursor directly.
             CATransaction::begin();
             CATransaction::setDisableActions(!retargeted);
             self.update_layers();
@@ -450,7 +457,8 @@ objc2::define_class!(
             let to = Self::segment_along(location, group_data, &bounds);
             let callback = state_ref.move_callback.clone().filter(|_| to != from);
             if callback.is_some() {
-                // The tab settles into its new place.
+                // Hold the dragged tab in its target slot until the caller
+                // calls `cancel_drag` and `update`, or `DROP_TIMEOUT` elapses.
                 let slots = to as f64 - from as f64;
                 drag.offset = Some(slots * tab_step(group_data, bounds));
                 drag.target = to;
@@ -492,7 +500,7 @@ objc2::define_class!(
             self.set_hovered_index(None);
         }
 
-        /// Puts a dropped tab back if the group's new order never arrived.
+        /// Revert a pending drop if the caller never called `cancel_drag`.
         #[unsafe(method(dropTimedOut))]
         fn drop_timed_out(&self) {
             let mut state = self.ivars().borrow_mut();
@@ -584,8 +592,7 @@ fn corner_radius(config: &GroupBars, bounds: CGRect) -> f64 {
 }
 
 impl ClickableIndicatorView {
-    /// Redraws the bar with every tab in its place at once, ending any slide
-    /// still under way.
+    /// Update layers immediately and cancel any in-flight tab animations.
     fn update_layers_without_animating(&self) {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -602,8 +609,8 @@ impl ClickableIndicatorView {
         CATransaction::commit();
     }
 
-    /// Drops the animations of the dragged tab's layers, so that it keeps up
-    /// with the mouse.
+    /// Remove implicit animations from the dragged tab's layers so it tracks
+    /// the cursor immediately.
     fn stop_animating_dragged_tab(&self) {
         let state = self.ivars().borrow();
         let Some(drag) = &state.drag else { return };
@@ -872,15 +879,18 @@ impl GroupIndicatorNSView {
         self.view.ivars().borrow_mut().move_callback = Some(callback);
     }
 
-    /// Ends a drag without moving the tab. Call this before updating the bar
-    /// with a new order of tabs.
+    /// Cancel any active or pending tab drag.
+    ///
+    /// Call before `update` when applying a reorder from `move_callback` so a
+    /// pending drop transitions directly to the new `GroupDisplayData` without
+    /// animating back first.
     pub fn cancel_drag(&mut self) {
         let Some(drag) = self.view.ivars().borrow_mut().drag.take() else {
             return;
         };
         if drag.dropped.is_some() {
-            // The bar already shows the tab where it was dropped, so the new
-            // order replaces it without the tabs sliding back first.
+            // The bar already displays the dropped order; defer redrawing until
+            // the next update and apply it without animation.
             self.view.ivars().borrow_mut().snap_next_update = true;
         } else {
             self.view.update_layers();
@@ -1332,14 +1342,14 @@ mod tests {
                 .map(|index| drag_displacement(index, from, to, offset, step))
                 .collect::<Vec<_>>()
         };
-        // Dragged toward the end, the tabs it passes move back by one.
+        // Dragging right shifts the passed tabs left by one slot.
         assert_eq!(displacements(0, 2, 170.0, 100.0), [170.0, -100.0, -100.0, 0.0]);
-        // Dragged toward the start, they move forward by one.
+        // Dragging left shifts the passed tabs right by one slot.
         assert_eq!(displacements(3, 1, -170.0, 100.0), [0.0, 100.0, 100.0, -170.0]);
-        // Still over its own place, only the dragged tab moves.
+        // Dragging within the original slot moves only the dragged tab.
         assert_eq!(displacements(1, 1, 20.0, 100.0), [0.0, 20.0, 0.0, 0.0]);
 
-        // On a vertical bar the next tab is further down, where y is lower.
+        // Vertical bars lay out tabs top-to-bottom; AppKit y increases upward.
         let group = GroupDisplayData {
             group_kind: GroupKind::Vertical,
             total_count: 3,

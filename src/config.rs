@@ -452,15 +452,15 @@ pub enum VerticalPlacement {
 }
 
 impl GroupBarsExperimental {
-    /// Whether tabs are labeled with a title or an icon.
+    /// Whether tab titles or icons are enabled.
     pub fn shows_labels(&self) -> bool {
         self.show_titles || self.show_icons
     }
 }
 
 impl Settings {
-    /// The thickness of group bars. Bars with labeled tabs have a minimum
-    /// thickness.
+    /// Effective group bar thickness, enforcing `labeled_min_thickness` when
+    /// tab labels are enabled.
     pub fn group_bar_thickness(&self) -> f64 {
         let thickness = self.group_bars.thickness;
         if self.experimental.group_bars.shows_labels() {
