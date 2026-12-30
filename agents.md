@@ -31,7 +31,9 @@ cargo run --example devtool -- replay "$trace"
 
 Prefer `crate::collections` for types it exports inside the library.
 
-Write code comments and doc comments in the imperative mood, even when nearby comments use the third person (for example, `/// Call f until...`). Comments say what the code does; explain why only when the reason isn't clear from the surrounding code and [ARCHITECTURE.md](ARCHITECTURE.md), or when the logic is subtle enough that a reader would otherwise assume it's wrong.
+Write code comments and doc comments in the imperative mood, even when nearby comments use the third person (for example, `/// Call f until...`). For simple getters and fields, describe the value directly instead of starting with "Return" (for example, `/// Whether tab labels are enabled.`); "Compute" is fine for non-trivial calculations.
+
+Skip comments that just restate an obvious name or signature. When a comment is needed, say what the code does in plain, concrete terms, naming the actual types, fields, or methods involved (in backticks) rather than paraphrasing them. Explain why only when the reason isn't clear from the surrounding code and [ARCHITECTURE.md](ARCHITECTURE.md), or when the logic is subtle enough that a reader would otherwise assume it's wrong. When a type coordinates a multi-step lifecycle – such as callbacks, async updates, or timeouts – explain the protocol once on the type instead of scattering partial hints across methods.
 
 Don't argue for a change in a comment. A comment is read by someone who has only ever seen the current code, so justifying it against what was there before, or against an alternative that was considered, is noise. Respect layer boundaries by keeping Reactor and layout internals out of comments in lower-level actors.
 
