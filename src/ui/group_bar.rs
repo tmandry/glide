@@ -84,6 +84,11 @@ pub type TabMoveCallback = Rc<dyn Fn(usize, usize)>;
 /// How far the mouse must move before a press on a tab becomes a drag.
 const DRAG_THRESHOLD: f64 = 8.0;
 
+/// Z-position for the dragged tab's selection highlight, above resting tabs.
+const DRAGGED_SELECTED_Z: f64 = 1.0;
+/// Z-position for the dragged tab's icon and title, above its highlight.
+const DRAGGED_LABEL_Z: f64 = 2.0;
+
 /// State for a tab press, drag, or pending drop.
 ///
 /// This view is a pure UI component that does not own the tab order. Dropping a
@@ -1084,7 +1089,11 @@ impl ClickableIndicatorView {
                 group_kind,
                 state.drag_offset(index, bounds),
             );
-            let z_position = if state.is_dragged(index) { 1.0 } else { 0.0 };
+            let z_position = if state.is_dragged(index) {
+                DRAGGED_LABEL_Z
+            } else {
+                0.0
+            };
             layers.icon.setZPosition(z_position);
             layers.title.setZPosition(z_position);
             let layout = LabelLayout::new(group_kind, segment, side);
@@ -1260,22 +1269,24 @@ impl ClickableIndicatorView {
             }
         };
 
-        let segment_frame = offset_along(
-            Self::calculate_segment_frame(group_data, bounds, group_data.selected_index),
-            group_data.group_kind,
-            self.ivars().borrow().drag_offset(group_data.selected_index, bounds),
-        );
-
-        selected_layer.setFrame(segment_frame);
-
-        let selected_color = {
+        let (segment_frame, is_dragged, selected_color) = {
             let state = self.ivars().borrow();
-            if group_data.is_selected {
+            let segment_frame = offset_along(
+                Self::calculate_segment_frame(group_data, bounds, group_data.selected_index),
+                group_data.group_kind,
+                state.drag_offset(group_data.selected_index, bounds),
+            );
+            let is_dragged = state.is_dragged(group_data.selected_index);
+            let selected_color = if group_data.is_selected {
                 state.config.selected_color.to_nscolor()
             } else {
                 state.config.inactive_selected_color.to_nscolor()
-            }
+            };
+            (segment_frame, is_dragged, selected_color)
         };
+
+        selected_layer.setFrame(segment_frame);
+        selected_layer.setZPosition(if is_dragged { DRAGGED_SELECTED_Z } else { 0.0 });
         selected_layer.setBackgroundColor(Some(&selected_color.CGColor()));
     }
 
