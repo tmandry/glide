@@ -684,9 +684,9 @@ impl ClickableIndicatorView {
     /// ends of the bar map to the first and last segments.
     fn segment_along(point: CGPoint, group_data: &GroupDisplayData, bounds: &CGRect) -> usize {
         let pct = match group_data.group_kind {
-            GroupKind::Horizontal => point.x / bounds.size.width,
+            GroupKind::Horizontal => (point.x - bounds.min().x) / bounds.size.width,
             // The first segment is at the top, and y increases upward.
-            GroupKind::Vertical => 1.0 - point.y / bounds.size.height,
+            GroupKind::Vertical => (bounds.max().y - point.y) / bounds.size.height,
         };
         let count = group_data.total_count;
         (pct * count as f64).floor().clamp(0.0, count.saturating_sub(1) as f64) as usize
@@ -741,30 +741,25 @@ impl GroupIndicatorNSView {
     }
 
     pub fn update(&mut self, group_data: GroupDisplayData) {
-        let (old_selected, snap) = {
+        let snap = {
             let mut state = self.view.ivars().borrow_mut();
             let snap = std::mem::take(&mut state.snap_next_update);
             if !snap && state.group_data.as_ref() == Some(&group_data) {
                 return;
             }
-            (state.group_data.as_ref().map(|d| d.selected_index), snap)
+            state.group_data = Some(group_data);
+            snap
         };
 
-        self.view.ivars().borrow_mut().group_data = Some(group_data.clone());
         // The tabs may have shifted under a mouse that hasn't moved.
         self.view.refresh_hover();
         if snap {
             self.view.update_layers_without_animating();
             return;
         }
+        // Changing the selected layer's frame here is implicitly animated by
+        // Core Animation.
         self.view.update_layers();
-
-        // Animate if selection changed
-        if let Some(old_index) = old_selected {
-            if old_index != group_data.selected_index {
-                self.view.animate_selection_change(old_index, group_data.selected_index);
-            }
-        }
     }
 
     pub fn set_config(&mut self, config: &GroupBars, experimental: &GroupBarsExperimental) {
@@ -838,45 +833,6 @@ impl GroupIndicatorNSView {
             }
         }
     }
-
-    /// Handle mouse down events for segment clicking
-    pub fn handle_mouse_down(&self, event: &NSEvent) {
-        let state = self.view.ivars().borrow();
-        let Some(group_data) = &state.group_data else {
-            return;
-        };
-
-        let Some(callback) = &state.click_callback else {
-            return;
-        };
-
-        // Convert event location to view coordinates
-        let location = self.view.convertPoint_fromView(event.locationInWindow(), None);
-
-        // Determine which segment was clicked
-        if let Some(segment_index) = self.segment_at_point(location, group_data) {
-            callback(segment_index);
-        }
-    }
-
-    /// Check if a point is inside this view and return the segment index if clicked
-    pub fn check_click(&self, window_point: CGPoint) -> Option<usize> {
-        let state = self.view.ivars().borrow();
-        let Some(group_data) = &state.group_data else {
-            return None;
-        };
-
-        // Convert window point to view coordinates
-        let view_point = self.view.convertPoint_fromView(window_point, None);
-
-        self.segment_at_point(view_point, group_data)
-    }
-
-    /// Determine which segment contains the given point
-    pub fn segment_at_point(&self, point: CGPoint, group_data: &GroupDisplayData) -> Option<usize> {
-        let bounds = self.view.bounds();
-        ClickableIndicatorView::segment_at_point_static(point, group_data, &bounds)
-    }
 }
 
 impl ClickableIndicatorView {
@@ -947,28 +903,6 @@ impl ClickableIndicatorView {
         };
 
         CGRect::new(CGPoint::new(seg_x, seg_y), CGSize::new(seg_width, seg_height))
-    }
-
-    fn animate_selection_change(&self, _from_index: usize, to_index: usize) {
-        let (selected_layer, group_data, bounds) = {
-            let state = self.ivars().borrow();
-            let Some(selected_layer) = state.selected_layer.clone() else {
-                return;
-            };
-            let Some(group_data) = state.group_data.clone() else {
-                return;
-            };
-            let bounds = self.bounds();
-            (selected_layer, group_data, bounds)
-        };
-
-        let to_frame = offset_along(
-            Self::calculate_segment_frame(&group_data, bounds, to_index),
-            group_data.group_kind,
-            self.ivars().borrow().drag_offset(to_index, bounds),
-        );
-
-        selected_layer.setFrame(to_frame);
     }
 }
 
@@ -1400,86 +1334,73 @@ mod tests {
     #[test]
     fn test_segment_click_detection() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 100.0));
-        let mtm =
-            MainThreadMarker::new().unwrap_or_else(|| unsafe { MainThreadMarker::new_unchecked() });
-        let config = crate::config::Config::default();
-        let settings = &config.settings;
-        let view = GroupIndicatorNSView::new(
-            bounds,
-            &settings.group_bars,
-            &settings.experimental.group_bars,
-            mtm,
-        );
-
-        let horizontal_group = GroupDisplayData {
-            group_kind: GroupKind::Horizontal,
-            total_count: 3,
-            selected_index: 1,
+        let group = |group_kind, total_count| GroupDisplayData {
+            group_kind,
+            total_count,
+            selected_index: 0,
             frame: bounds,
             is_selected: true,
             tabs: vec![],
         };
 
-        // Test horizontal segments (each segment is 100px wide)
-        // Segment 0: x 0-100, Segment 1: x 100-200, Segment 2: x 200-300
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(50.0, 98.0), &horizontal_group),
-            Some(0)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(150.0, 98.0), &horizontal_group),
-            Some(1)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(250.0, 98.0), &horizontal_group),
-            Some(2)
-        );
-
-        // Test outside view bounds
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(50.0, -10.0), &horizontal_group),
-            None
-        );
-
-        let vertical_group = GroupDisplayData {
-            group_kind: GroupKind::Vertical,
-            total_count: 4,
-            selected_index: 2,
-            frame: bounds,
-            is_selected: true,
-            tabs: vec![],
+        // Horizontal segments are 100px wide, ordered left to right.
+        let horizontal = group(GroupKind::Horizontal, 3);
+        let hit = |x, y| {
+            ClickableIndicatorView::segment_at_point_static(
+                CGPoint::new(x, y),
+                &horizontal,
+                &bounds,
+            )
         };
+        assert_eq!(hit(50.0, 98.0), Some(0));
+        assert_eq!(hit(150.0, 98.0), Some(1));
+        assert_eq!(hit(250.0, 98.0), Some(2));
+        assert_eq!(hit(300.0, 98.0), Some(2)); // far edge
+        assert_eq!(hit(50.0, -10.0), None);
 
-        // Test vertical segments (each segment is 25px tall), which run from
-        // the top of the bar down while y increases upward.
-        // Segment 0: y 75-100, Segment 1: y 50-75, etc.
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 87.0), &vertical_group),
-            Some(0)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 62.0), &vertical_group),
-            Some(1)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 37.0), &vertical_group),
-            Some(2)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 12.0), &vertical_group),
-            Some(3)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 0.0), &vertical_group),
-            Some(3)
-        );
+        // Vertical segments are 25px tall, ordered top to bottom (y is up).
+        let vertical = group(GroupKind::Vertical, 4);
+        let hit = |x, y| {
+            ClickableIndicatorView::segment_at_point_static(CGPoint::new(x, y), &vertical, &bounds)
+        };
+        assert_eq!(hit(298.0, 87.0), Some(0));
+        assert_eq!(hit(298.0, 62.0), Some(1));
+        assert_eq!(hit(298.0, 37.0), Some(2));
+        assert_eq!(hit(298.0, 12.0), Some(3));
+        assert_eq!(hit(298.0, 0.0), Some(3)); // far edge
+        assert_eq!(hit(-10.0, 50.0), None);
 
-        // Test outside bar area
-        // Test outside view bounds
         assert_eq!(
-            view.segment_at_point(CGPoint::new(-10.0, 50.0), &vertical_group),
+            ClickableIndicatorView::segment_at_point_static(
+                CGPoint::new(10.0, 10.0),
+                &group(GroupKind::Horizontal, 0),
+                &bounds,
+            ),
             None
         );
+    }
+
+    #[test]
+    fn hit_testing_matches_drawn_segments() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 120.0));
+        for kind in [GroupKind::Horizontal, GroupKind::Vertical] {
+            let data = GroupDisplayData {
+                group_kind: kind,
+                total_count: 5,
+                selected_index: 0,
+                frame: bounds,
+                is_selected: true,
+                tabs: vec![],
+            };
+            for index in 0..5 {
+                let frame = ClickableIndicatorView::calculate_segment_frame(&data, bounds, index);
+                assert_eq!(
+                    ClickableIndicatorView::segment_at_point_static(frame.mid(), &data, &bounds),
+                    Some(index),
+                    "{kind:?} segment {index}"
+                );
+            }
+        }
     }
 
     #[test]
