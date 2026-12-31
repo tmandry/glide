@@ -13,11 +13,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send, sel};
+use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
@@ -33,6 +32,7 @@ use redact::Secret;
 
 use crate::config::{Color, GroupBarStyle, GroupBars, GroupBarsExperimental};
 use crate::sys::geometry::CGRectExt;
+use crate::sys::window_server::WindowId;
 
 pub trait ColorExt {
     fn to_nscolor(&self) -> Retained<NSColor>;
@@ -56,24 +56,36 @@ pub enum GroupKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupDisplayData {
     pub group_kind: GroupKind,
-    pub total_count: usize,
     pub selected_index: usize,
     pub frame: CGRect,
     pub is_selected: bool,
-    /// Labels for each segment. May be shorter than `total_count` if some are
-    /// unknown.
-    pub tabs: Vec<TabLabel>,
+    /// Tabs in display order.
+    pub tabs: Vec<TabData>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct TabLabel {
+/// Data for a single tab in a group bar.
+#[derive(Debug, Clone)]
+pub struct TabData {
+    pub id: WindowId,
     pub title: Secret<String>,
     pub icon: Option<Retained<NSImage>>,
 }
 
-impl PartialEq for TabLabel {
+impl TabData {
+    pub fn new(id: WindowId) -> Self {
+        Self {
+            id,
+            title: Secret::default(),
+            icon: None,
+        }
+    }
+}
+
+impl PartialEq for TabData {
     fn eq(&self, other: &Self) -> bool {
-        self.title.expose_secret() == other.title.expose_secret() && self.icon == other.icon
+        self.id == other.id
+            && self.title.expose_secret() == other.title.expose_secret()
+            && self.icon == other.icon
     }
 }
 
@@ -93,11 +105,10 @@ const DRAGGED_LABEL_Z: f64 = 2.0;
 ///
 /// This view is a pure UI component that does not own the tab order. Dropping a
 /// tab notifies the owner via `move_callback` and optimistically holds the tab
-/// in its target slot (`dropped = Some(...)`) so it does not flash back to its
-/// old position while the owner applies the reorder asynchronously. Once the
-/// new order arrives, the owner calls `cancel_drag` and `update` to replace the
-/// display in place; if no reorder arrives within `DROP_TIMEOUT`, the view
-/// reverts to `group_data`.
+/// in its target slot (`dropped = true`) so it does not flash back to its old
+/// position while the owner applies the reorder asynchronously. When `update`
+/// receives a `GroupDisplayData` with a different tab list, the pending drop is
+/// cleared and the new order is applied in place without animating.
 struct TabDrag {
     index: usize,
     /// Where along the bar the press began.
@@ -106,13 +117,9 @@ struct TabDrag {
     offset: Option<f64>,
     /// Target index where the dragged tab will land.
     target: usize,
-    /// When the tab was dropped; `Some` while holding the optimistic order.
-    dropped: Option<Instant>,
+    /// Whether the tab has been dropped and is holding the optimistic order.
+    dropped: bool,
 }
-
-/// Time to hold a dropped tab in its target slot if `cancel_drag` is not
-/// called.
-const DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Compute the displacement of `index` while dragging `from` toward `to` by
 /// `offset`, shifting any passed tabs by `step`.
@@ -130,7 +137,7 @@ fn drag_displacement(index: usize, from: usize, to: usize, offset: f64, step: f6
 
 /// Signed distance between adjacent tabs along the bar axis.
 fn tab_step(group_data: &GroupDisplayData, bounds: CGRect) -> f64 {
-    let count = group_data.total_count.max(1) as f64;
+    let count = group_data.tabs.len().max(1) as f64;
     match group_data.group_kind {
         GroupKind::Horizontal => bounds.size.width / count,
         // Tab 0 is at the top; AppKit y increases upward.
@@ -243,14 +250,60 @@ pub struct IndicatorState {
     /// The segment under the mouse.
     hovered_index: Option<usize>,
     drag: Option<TabDrag>,
-    /// Skip animations on the next `update` call.
-    snap_next_update: bool,
     click_callback: Option<SegmentClickCallback>,
     close_callback: Option<SegmentClickCallback>,
     move_callback: Option<TabMoveCallback>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateKind {
+    Unchanged,
+    Animate,
+    Snap,
+}
+
 impl IndicatorState {
+    fn new(config: &GroupBars, experimental: &GroupBarsExperimental) -> Self {
+        Self {
+            config: config.clone(),
+            experimental: experimental.clone(),
+            backdrop: None,
+            group_data: None,
+            background_layer: None,
+            separator_layers: Vec::new(),
+            selected_layer: None,
+            label_layers: Vec::new(),
+            close_button: None,
+            hover_layer: None,
+            hovered_index: None,
+            drag: None,
+            click_callback: None,
+            close_callback: None,
+            move_callback: None,
+        }
+    }
+
+    /// Replace `group_data`, cancelling any drag when the tab list changes.
+    ///
+    /// Returns `UpdateKind::Snap` when a pending drop's reorder arrives so the
+    /// bar transitions in place without animating back first.
+    fn set_group_data(&mut self, group_data: GroupDisplayData) -> UpdateKind {
+        let tabs_changed = self.group_data.as_ref().is_some_and(|old| {
+            old.tabs.len() != group_data.tabs.len()
+                || old.tabs.iter().zip(&group_data.tabs).any(|(a, b)| a.id != b.id)
+        });
+        let snap = tabs_changed && self.drag.take().is_some_and(|drag| drag.dropped);
+        if !snap && self.group_data.as_ref() == Some(&group_data) {
+            return UpdateKind::Unchanged;
+        }
+        self.group_data = Some(group_data);
+        if snap {
+            UpdateKind::Snap
+        } else {
+            UpdateKind::Animate
+        }
+    }
+
     /// Drag displacement for the tab at `index`.
     fn drag_offset(&self, index: usize, bounds: CGRect) -> f64 {
         match (&self.drag, &self.group_data) {
@@ -363,7 +416,7 @@ objc2::define_class!(
             let state = self.ivars().borrow();
             // Ignore clicks while a drop is pending; visual tab order may not
             // match `group_data` yet.
-            if state.drag.as_ref().is_some_and(|drag| drag.dropped.is_some()) {
+            if state.drag.as_ref().is_some_and(|drag| drag.dropped) {
                 return;
             }
             let Some(group_data) = &state.group_data else { return };
@@ -399,7 +452,7 @@ objc2::define_class!(
                     start,
                     offset: None,
                     target: segment_index,
-                    dropped: None,
+                    dropped: false,
                 });
             }
             if let Some(callback) = callback {
@@ -417,7 +470,7 @@ objc2::define_class!(
                 let (Some(drag), Some(group_data)) = (&mut state.drag, &state.group_data) else {
                     return;
                 };
-                if drag.dropped.is_some() {
+                if drag.dropped {
                     return;
                 }
                 let along = match group_data.group_kind {
@@ -451,7 +504,7 @@ objc2::define_class!(
             let mut state = self.ivars().borrow_mut();
             let state_ref = &mut *state;
             let Some(drag) = &mut state_ref.drag else { return };
-            if drag.dropped.is_some() {
+            if drag.dropped {
                 return;
             }
             let from = drag.index;
@@ -462,26 +515,18 @@ objc2::define_class!(
             let to = Self::segment_along(location, group_data, &bounds);
             let callback = state_ref.move_callback.clone().filter(|_| to != from);
             if callback.is_some() {
-                // Hold the dragged tab in its target slot until the caller
-                // calls `cancel_drag` and `update`, or `DROP_TIMEOUT` elapses.
+                // Hold the dragged tab in its target slot until `update`
+                // arrives with the new tab order.
                 let slots = to as f64 - from as f64;
                 drag.offset = Some(slots * tab_step(group_data, bounds));
                 drag.target = to;
-                drag.dropped = Some(Instant::now());
+                drag.dropped = true;
             } else {
                 state_ref.drag = None;
             }
             drop(state);
             if let Some(callback) = callback {
                 self.update_layers_without_animating();
-                let _: () = unsafe {
-                    msg_send![
-                        self,
-                        performSelector: sel!(dropTimedOut),
-                        withObject: None::<&AnyObject>,
-                        afterDelay: DROP_TIMEOUT.as_secs_f64(),
-                    ]
-                };
                 callback(from, to);
             } else {
                 self.update_layers();
@@ -503,22 +548,6 @@ objc2::define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.set_hovered_index(None);
-        }
-
-        /// Revert a pending drop if the caller never called `cancel_drag`.
-        #[unsafe(method(dropTimedOut))]
-        fn drop_timed_out(&self) {
-            let mut state = self.ivars().borrow_mut();
-            let expired = state
-                .drag
-                .as_ref()
-                .and_then(|drag| drag.dropped)
-                .is_some_and(|at| at.elapsed() >= DROP_TIMEOUT);
-            if expired {
-                state.drag = None;
-                drop(state);
-                self.update_layers();
-            }
         }
     }
 );
@@ -669,60 +698,8 @@ impl ClickableIndicatorView {
 
     /// Highlights the hovered tab of a labeled bar and shows its close button.
     fn update_hover_layers(&self) {
-        let bounds = self.bounds();
         let Some(parent_layer) = self.layer() else { return };
-        let mut state = self.ivars().borrow_mut();
-        let state = &mut *state;
-        let hovered =
-            state
-                .group_data
-                .as_ref()
-                .zip(state.hovered_index)
-                .filter(|(group_data, index)| {
-                    state.experimental.shows_labels()
-                        && *index < group_data.total_count
-                        && !state.is_dragging()
-                });
-        let close_frame = hovered
-            .and_then(|(group_data, index)| Self::close_button_frame(group_data, bounds, index));
-        // Jump straight to the hovered tab rather than sliding between tabs.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        match close_frame {
-            Some(frame) => {
-                state
-                    .close_button
-                    .get_or_insert_with(|| CloseButton::new(&parent_layer))
-                    .update(frame, &state.experimental);
-            }
-            None => {
-                if let Some(button) = &state.close_button {
-                    button.square.setHidden(true);
-                }
-            }
-        }
-        match hovered {
-            Some((group_data, index)) => {
-                // The selected tab is already highlighted.
-                let highlight = index != group_data.selected_index;
-                let hover_layer = state.hover_layer.get_or_insert_with(|| {
-                    let layer = CALayer::layer();
-                    // Below the labels, above the bar's background.
-                    parent_layer.insertSublayer_above(&layer, state.background_layer.as_deref());
-                    layer
-                });
-                hover_layer.setFrame(Self::calculate_segment_frame(group_data, bounds, index));
-                let hover_color = state.experimental.hover_color.to_nscolor();
-                hover_layer.setBackgroundColor(Some(&hover_color.CGColor()));
-                hover_layer.setHidden(!highlight);
-            }
-            None => {
-                if let Some(layer) = &state.hover_layer {
-                    layer.setHidden(true);
-                }
-            }
-        }
-        CATransaction::commit();
+        self.ivars().borrow_mut().update_hover_layers(&parent_layer, self.bounds());
     }
 
     fn segment_at_point_static(
@@ -734,7 +711,7 @@ impl ClickableIndicatorView {
             return None;
         }
 
-        if group_data.total_count == 0 {
+        if group_data.tabs.is_empty() {
             return None;
         }
 
@@ -745,11 +722,11 @@ impl ClickableIndicatorView {
     /// ends of the bar map to the first and last segments.
     fn segment_along(point: CGPoint, group_data: &GroupDisplayData, bounds: &CGRect) -> usize {
         let pct = match group_data.group_kind {
-            GroupKind::Horizontal => point.x / bounds.size.width,
+            GroupKind::Horizontal => (point.x - bounds.min().x) / bounds.size.width,
             // The first segment is at the top, and y increases upward.
-            GroupKind::Vertical => 1.0 - point.y / bounds.size.height,
+            GroupKind::Vertical => (bounds.max().y - point.y) / bounds.size.height,
         };
-        let count = group_data.total_count;
+        let count = group_data.tabs.len();
         (pct * count as f64).floor().clamp(0.0, count.saturating_sub(1) as f64) as usize
     }
 }
@@ -761,24 +738,7 @@ impl GroupIndicatorNSView {
         experimental: &GroupBarsExperimental,
         mtm: MainThreadMarker,
     ) -> Self {
-        let state = IndicatorState {
-            config: config.clone(),
-            experimental: experimental.clone(),
-            backdrop: None,
-            group_data: None,
-            background_layer: None,
-            separator_layers: Vec::new(),
-            selected_layer: None,
-            label_layers: Vec::new(),
-            close_button: None,
-            hover_layer: None,
-            hovered_index: None,
-            click_callback: None,
-            close_callback: None,
-            drag: None,
-            snap_next_update: false,
-            move_callback: None,
-        };
+        let state = IndicatorState::new(config, experimental);
         let view = ClickableIndicatorView::alloc(mtm).set_ivars(RefCell::new(state));
         // The view fills `root`, which takes `frame`.
         let bounds = CGRect::new(CGPoint::ZERO, frame.size);
@@ -819,29 +779,19 @@ impl GroupIndicatorNSView {
     }
 
     pub fn update(&mut self, group_data: GroupDisplayData) {
-        let (old_selected, snap) = {
-            let mut state = self.view.ivars().borrow_mut();
-            let snap = std::mem::take(&mut state.snap_next_update);
-            if !snap && state.group_data.as_ref() == Some(&group_data) {
-                return;
-            }
-            (state.group_data.as_ref().map(|d| d.selected_index), snap)
-        };
-
-        self.view.ivars().borrow_mut().group_data = Some(group_data.clone());
-        // The tabs may have shifted under a mouse that hasn't moved.
-        self.view.refresh_hover();
-        if snap {
-            self.view.update_layers_without_animating();
+        let update = self.view.ivars().borrow_mut().set_group_data(group_data);
+        if matches!(update, UpdateKind::Unchanged) {
             return;
         }
-        self.view.update_layers();
 
-        // Animate if selection changed
-        if let Some(old_index) = old_selected {
-            if old_index != group_data.selected_index {
-                self.view.animate_selection_change(old_index, group_data.selected_index);
-            }
+        // The tabs may have shifted under a mouse that hasn't moved.
+        self.view.refresh_hover();
+        match update {
+            UpdateKind::Snap => self.view.update_layers_without_animating(),
+            // Changing the selected layer's frame here is implicitly animated by
+            // Core Animation.
+            UpdateKind::Animate => self.view.update_layers(),
+            UpdateKind::Unchanged => unreachable!(),
         }
     }
 
@@ -885,19 +835,8 @@ impl GroupIndicatorNSView {
     }
 
     /// Cancel any active or pending tab drag.
-    ///
-    /// Call before `update` when applying a reorder from `move_callback` so a
-    /// pending drop transitions directly to the new `GroupDisplayData` without
-    /// animating back first.
     pub fn cancel_drag(&mut self) {
-        let Some(drag) = self.view.ivars().borrow_mut().drag.take() else {
-            return;
-        };
-        if drag.dropped.is_some() {
-            // The bar already displays the dropped order; defer redrawing until
-            // the next update and apply it without animation.
-            self.view.ivars().borrow_mut().snap_next_update = true;
-        } else {
+        if self.view.ivars().borrow_mut().drag.take().is_some() {
             self.view.update_layers();
         }
     }
@@ -909,51 +848,12 @@ impl GroupIndicatorNSView {
     /// Handle a click at the given segment index (for demo purposes)
     pub fn click_segment(&mut self, segment_index: usize) {
         if let Some(group_data) = self.group_data() {
-            if segment_index < group_data.total_count {
+            if segment_index < group_data.tabs.len() {
                 let mut updated_data = group_data;
                 updated_data.selected_index = segment_index;
                 self.update(updated_data);
             }
         }
-    }
-
-    /// Handle mouse down events for segment clicking
-    pub fn handle_mouse_down(&self, event: &NSEvent) {
-        let state = self.view.ivars().borrow();
-        let Some(group_data) = &state.group_data else {
-            return;
-        };
-
-        let Some(callback) = &state.click_callback else {
-            return;
-        };
-
-        // Convert event location to view coordinates
-        let location = self.view.convertPoint_fromView(event.locationInWindow(), None);
-
-        // Determine which segment was clicked
-        if let Some(segment_index) = self.segment_at_point(location, group_data) {
-            callback(segment_index);
-        }
-    }
-
-    /// Check if a point is inside this view and return the segment index if clicked
-    pub fn check_click(&self, window_point: CGPoint) -> Option<usize> {
-        let state = self.view.ivars().borrow();
-        let Some(group_data) = &state.group_data else {
-            return None;
-        };
-
-        // Convert window point to view coordinates
-        let view_point = self.view.convertPoint_fromView(window_point, None);
-
-        self.segment_at_point(view_point, group_data)
-    }
-
-    /// Determine which segment contains the given point
-    pub fn segment_at_point(&self, point: CGPoint, group_data: &GroupDisplayData) -> Option<usize> {
-        let bounds = self.view.bounds();
-        ClickableIndicatorView::segment_at_point_static(point, group_data, &bounds)
     }
 }
 
@@ -986,8 +886,52 @@ impl ClickableIndicatorView {
 
     /// Clear all layers
     fn clear_layers(&self) {
+        self.ivars().borrow_mut().clear_layers(self.layer().as_deref());
+    }
+
+    /// Update the layer structure to match current group data
+    fn update_layers(&self) {
+        let Some(parent_layer) = self.layer() else {
+            return;
+        };
+        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        self.ivars().borrow_mut().update_layers(&parent_layer, self.bounds(), scale);
+    }
+
+    fn calculate_segment_frame(
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+        segment_index: usize,
+    ) -> CGRect {
+        let segment_length = match group_data.group_kind {
+            GroupKind::Horizontal => bounds.size.width / group_data.tabs.len() as f64,
+            GroupKind::Vertical => bounds.size.height / group_data.tabs.len() as f64,
+        };
+
+        let (seg_x, seg_y, seg_width, seg_height) = match group_data.group_kind {
+            GroupKind::Horizontal => {
+                let seg_start = segment_index as f64 * segment_length;
+                (seg_start, 0.0, segment_length, bounds.size.height)
+            }
+            GroupKind::Vertical => {
+                let seg_start = segment_index as f64 * segment_length;
+                (
+                    0.0,
+                    bounds.size.height - seg_start - segment_length,
+                    bounds.size.width,
+                    segment_length,
+                )
+            }
+        };
+
+        CGRect::new(CGPoint::new(seg_x, seg_y), CGSize::new(seg_width, seg_height))
+    }
+}
+
+impl IndicatorState {
+    fn clear_layers(&mut self, parent_layer: Option<&CALayer>) {
         unsafe {
-            if let Some(parent_layer) = self.layer() {
+            if let Some(parent_layer) = parent_layer {
                 if let Some(sublayers) = parent_layer.sublayers() {
                     // Convert to vec before iterating to avoid mutation panic.
                     for sublayer in sublayers.to_vec() {
@@ -997,63 +941,99 @@ impl ClickableIndicatorView {
             }
         }
 
-        let mut state = self.ivars().borrow_mut();
-        state.background_layer = None;
-        state.separator_layers.clear();
-        state.selected_layer = None;
-        state.label_layers.clear();
-        state.close_button = None;
-        state.hover_layer = None;
+        self.background_layer = None;
+        self.separator_layers.clear();
+        self.selected_layer = None;
+        self.label_layers.clear();
+        self.close_button = None;
+        self.hover_layer = None;
     }
 
-    /// Update the layer structure to match current group data
-    fn update_layers(&self) {
-        let group_data = match self.ivars().borrow().group_data.clone() {
-            Some(data) => data,
-            None => {
-                self.clear_layers();
-                return;
+    fn update_layers(&mut self, parent_layer: &CALayer, bounds: CGRect, scale: f64) {
+        let Some(group_data) = self.group_data.clone() else {
+            self.clear_layers(Some(parent_layer));
+            return;
+        };
+
+        self.ensure_separator_layers(group_data.tabs.len());
+        self.update_background_layer(parent_layer, &group_data, bounds);
+        self.update_separator_layers(parent_layer, &group_data, bounds);
+        self.update_selected_layer(parent_layer, &group_data, bounds);
+        self.update_label_layers(parent_layer, &group_data, bounds, scale);
+        self.update_hover_layers(parent_layer, bounds);
+    }
+
+    fn update_hover_layers(&mut self, parent_layer: &CALayer, bounds: CGRect) {
+        let hovered =
+            self.group_data.as_ref().zip(self.hovered_index).filter(|(group_data, index)| {
+                self.experimental.shows_labels()
+                    && *index < group_data.tabs.len()
+                    && !self.is_dragging()
+            });
+        let close_frame = hovered.and_then(|(group_data, index)| {
+            ClickableIndicatorView::close_button_frame(group_data, bounds, index)
+        });
+        // Jump straight to the hovered tab rather than sliding between tabs.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        match close_frame {
+            Some(frame) => {
+                self.close_button
+                    .get_or_insert_with(|| CloseButton::new(parent_layer))
+                    .update(frame, &self.experimental);
             }
-        };
-
-        let bounds = self.bounds();
-
-        let parent_layer = match self.layer() {
-            Some(layer) => layer,
-            None => return,
-        };
-
-        // Ensure we have the right number of separator layers
-        self.ensure_separator_layers(group_data.total_count);
-
-        self.update_background_layer(&parent_layer, &group_data, bounds);
-        self.update_separator_layers(&parent_layer, &group_data, bounds);
-        self.update_selected_layer(&parent_layer, &group_data, bounds);
-        self.update_label_layers(&parent_layer, &group_data, bounds);
-        self.update_hover_layers();
+            None => {
+                if let Some(button) = &self.close_button {
+                    button.square.setHidden(true);
+                }
+            }
+        }
+        match hovered {
+            Some((group_data, index)) => {
+                // The selected tab is already highlighted.
+                let highlight = index != group_data.selected_index;
+                let hover_layer = self.hover_layer.get_or_insert_with(|| {
+                    let layer = CALayer::layer();
+                    // Below the labels, above the bar's background.
+                    parent_layer.insertSublayer_above(&layer, self.background_layer.as_deref());
+                    layer
+                });
+                hover_layer.setFrame(ClickableIndicatorView::calculate_segment_frame(
+                    group_data, bounds, index,
+                ));
+                let hover_color = self.experimental.hover_color.to_nscolor();
+                hover_layer.setBackgroundColor(Some(&hover_color.CGColor()));
+                hover_layer.setHidden(!highlight);
+            }
+            None => {
+                if let Some(layer) = &self.hover_layer {
+                    layer.setHidden(true);
+                }
+            }
+        }
+        CATransaction::commit();
     }
 
-    /// Lays out the icon and title of each tab.
+    /// Lay out the icon and title of each tab.
     fn update_label_layers(
-        &self,
+        &mut self,
         parent_layer: &CALayer,
         group_data: &GroupDisplayData,
         bounds: CGRect,
+        scale: f64,
     ) {
-        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
-        let mut state = self.ivars().borrow_mut();
-        let show_titles = state.experimental.show_titles;
-        let show_icons = state.experimental.show_icons;
-        let wanted = if state.experimental.shows_labels() {
-            group_data.tabs.len().min(group_data.total_count)
+        let show_titles = self.experimental.show_titles;
+        let show_icons = self.experimental.show_icons;
+        let wanted = if self.experimental.shows_labels() {
+            group_data.tabs.len()
         } else {
             0
         };
-        while state.label_layers.len() > wanted {
-            state.label_layers.pop().unwrap().remove();
+        while self.label_layers.len() > wanted {
+            self.label_layers.pop().unwrap().remove();
         }
-        while state.label_layers.len() < wanted {
-            state.label_layers.push(LabelLayers::new(parent_layer));
+        while self.label_layers.len() < wanted {
+            self.label_layers.push(LabelLayers::new(parent_layer));
         }
 
         let group_kind = group_data.group_kind;
@@ -1079,17 +1059,17 @@ impl ClickableIndicatorView {
         };
         let regular = NSFont::systemFontOfSize(font_size);
         let bold = NSFont::boldSystemFontOfSize(font_size);
-        let text_color = state.experimental.text_color;
-        let inactive_text_color = state.experimental.inactive_text_color;
+        let text_color = self.experimental.text_color;
+        let inactive_text_color = self.experimental.inactive_text_color;
 
-        for (index, (layers, tab)) in state.label_layers.iter().zip(&group_data.tabs).enumerate() {
+        for (index, (layers, tab)) in self.label_layers.iter().zip(&group_data.tabs).enumerate() {
             let is_active = index == group_data.selected_index;
             let segment = offset_along(
-                Self::calculate_segment_frame(group_data, bounds, index),
+                ClickableIndicatorView::calculate_segment_frame(group_data, bounds, index),
                 group_kind,
-                state.drag_offset(index, bounds),
+                self.drag_offset(index, bounds),
             );
-            let z_position = if state.is_dragged(index) {
+            let z_position = if self.is_dragged(index) {
                 DRAGGED_LABEL_Z
             } else {
                 0.0
@@ -1132,70 +1112,52 @@ impl ClickableIndicatorView {
         }
     }
 
-    /// Ensure we have the correct number of separator layers
-    fn ensure_separator_layers(&self, total_count: usize) {
-        // We need (total_count - 1) separators between segments
-        let needed_count = if total_count > 1 { total_count - 1 } else { 0 };
-
-        let mut state = self.ivars().borrow_mut();
-
-        // Remove excess layers
-        while state.separator_layers.len() > needed_count {
-            if let Some(layer) = state.separator_layers.pop() {
+    fn ensure_separator_layers(&mut self, total_count: usize) {
+        let needed_count = total_count.saturating_sub(1);
+        while self.separator_layers.len() > needed_count {
+            if let Some(layer) = self.separator_layers.pop() {
                 layer.removeFromSuperlayer();
             }
         }
-
-        // Add missing layers
-        while state.separator_layers.len() < needed_count {
-            let layer = CALayer::layer();
-            state.separator_layers.push(layer);
+        while self.separator_layers.len() < needed_count {
+            self.separator_layers.push(CALayer::layer());
         }
     }
 
     fn update_background_layer(
-        &self,
+        &mut self,
         parent_layer: &CALayer,
         group_data: &GroupDisplayData,
         bounds: CGRect,
     ) {
-        let mut state = self.ivars().borrow_mut();
-
-        let background_layer = if let Some(existing) = &state.background_layer {
-            existing.clone()
-        } else {
+        let background_layer = self.background_layer.get_or_insert_with(|| {
             let layer = CALayer::layer();
             parent_layer.addSublayer(&layer);
-            state.background_layer = Some(layer.clone());
             layer
-        };
-
-        // Use full view bounds for the background layer
+        });
         background_layer.setFrame(bounds);
 
-        // Update appearance
         let bg_color = if group_data.is_selected {
-            state.config.background_color
+            self.config.background_color
         } else {
-            state.config.inactive_background_color
+            self.config.inactive_background_color
         };
-        let paint_background = match &state.backdrop {
+        let paint_background = match &self.backdrop {
             Some(backdrop) => {
-                backdrop.set_appearance(corner_radius(&state.config, bounds), &bg_color)
+                backdrop.set_appearance(corner_radius(&self.config, bounds), &bg_color)
             }
             None => true,
         };
-        let border_color = state.config.border_color.to_nscolor();
+        let border_color = self.config.border_color.to_nscolor();
         background_layer.setBackgroundColor(
             paint_background.then(|| bg_color.to_nscolor().CGColor()).as_deref(),
         );
         background_layer.setBorderColor(Some(&border_color.CGColor()));
-        background_layer.setBorderWidth(state.config.border_width);
+        background_layer.setBorderWidth(self.config.border_width);
 
-        // Also update the mask here.
         if let Some(mask) = parent_layer.mask() {
             mask.setFrame(bounds);
-            mask.setCornerRadius(corner_radius(&state.config, bounds));
+            mask.setCornerRadius(corner_radius(&self.config, bounds));
             mask.setBackgroundColor(Some(&NSColor::whiteColor().CGColor()));
         }
     }
@@ -1206,40 +1168,27 @@ impl ClickableIndicatorView {
         group_data: &GroupDisplayData,
         bounds: CGRect,
     ) {
-        if group_data.total_count <= 1 {
+        if group_data.tabs.len() <= 1 {
             return;
         }
 
         let segment_length = match group_data.group_kind {
-            GroupKind::Horizontal => bounds.size.width / group_data.total_count as f64,
-            GroupKind::Vertical => bounds.size.height / group_data.total_count as f64,
+            GroupKind::Horizontal => bounds.size.width / group_data.tabs.len() as f64,
+            GroupKind::Vertical => bounds.size.height / group_data.tabs.len() as f64,
         };
 
-        let state = self.ivars().borrow();
-        let separator_color = state.config.border_color.to_nscolor().CGColor();
-        for (index, layer) in state.separator_layers.iter().enumerate() {
-            // Calculate separator position (between segments)
+        let separator_color = self.config.border_color.to_nscolor().CGColor();
+        for (index, layer) in self.separator_layers.iter().enumerate() {
             let separator_pos = (index + 1) as f64 * segment_length;
-
             let (sep_x, sep_y, sep_width, sep_height) = match group_data.group_kind {
-                GroupKind::Horizontal => {
-                    // Vertical line separators
-                    (separator_pos - 0.5, 0.0, 1.0, bounds.size.height)
-                }
-                GroupKind::Vertical => {
-                    // Horizontal line separators
-                    (0.0, separator_pos - 0.5, bounds.size.width, 1.0)
-                }
+                GroupKind::Horizontal => (separator_pos - 0.5, 0.0, 1.0, bounds.size.height),
+                GroupKind::Vertical => (0.0, separator_pos - 0.5, bounds.size.width, 1.0),
             };
-
             layer.setFrame(CGRect::new(
                 CGPoint::new(sep_x, sep_y),
                 CGSize::new(sep_width, sep_height),
             ));
-
             layer.setBackgroundColor(Some(&separator_color));
-
-            // Ensure layer is added to parent
             if layer.superlayer().is_none() {
                 parent_layer.addSublayer(layer);
             }
@@ -1247,104 +1196,49 @@ impl ClickableIndicatorView {
     }
 
     fn update_selected_layer(
-        &self,
+        &mut self,
         parent_layer: &CALayer,
         group_data: &GroupDisplayData,
         bounds: CGRect,
     ) {
-        if group_data.total_count == 0 {
+        if group_data.tabs.is_empty() {
             return;
         }
 
-        let selected_layer = {
-            let mut state = self.ivars().borrow_mut();
-
-            if let Some(existing) = &state.selected_layer {
-                existing.clone()
-            } else {
-                let layer = CALayer::layer();
-                parent_layer.addSublayer(&layer);
-                state.selected_layer = Some(layer.clone());
-                layer
-            }
+        let segment_frame = offset_along(
+            ClickableIndicatorView::calculate_segment_frame(
+                group_data,
+                bounds,
+                group_data.selected_index,
+            ),
+            group_data.group_kind,
+            self.drag_offset(group_data.selected_index, bounds),
+        );
+        let is_dragged = self.is_dragged(group_data.selected_index);
+        let selected_color = if group_data.is_selected {
+            self.config.selected_color.to_nscolor()
+        } else {
+            self.config.inactive_selected_color.to_nscolor()
         };
 
-        let (segment_frame, is_dragged, selected_color) = {
-            let state = self.ivars().borrow();
-            let segment_frame = offset_along(
-                Self::calculate_segment_frame(group_data, bounds, group_data.selected_index),
-                group_data.group_kind,
-                state.drag_offset(group_data.selected_index, bounds),
-            );
-            let is_dragged = state.is_dragged(group_data.selected_index);
-            let selected_color = if group_data.is_selected {
-                state.config.selected_color.to_nscolor()
-            } else {
-                state.config.inactive_selected_color.to_nscolor()
-            };
-            (segment_frame, is_dragged, selected_color)
-        };
-
+        let selected_layer = self.selected_layer.get_or_insert_with(|| {
+            let layer = CALayer::layer();
+            parent_layer.addSublayer(&layer);
+            layer
+        });
         selected_layer.setFrame(segment_frame);
         selected_layer.setZPosition(if is_dragged { DRAGGED_SELECTED_Z } else { 0.0 });
         selected_layer.setBackgroundColor(Some(&selected_color.CGColor()));
-    }
-
-    fn calculate_segment_frame(
-        group_data: &GroupDisplayData,
-        bounds: CGRect,
-        segment_index: usize,
-    ) -> CGRect {
-        let segment_length = match group_data.group_kind {
-            GroupKind::Horizontal => bounds.size.width / group_data.total_count as f64,
-            GroupKind::Vertical => bounds.size.height / group_data.total_count as f64,
-        };
-
-        let (seg_x, seg_y, seg_width, seg_height) = match group_data.group_kind {
-            GroupKind::Horizontal => {
-                let seg_start = segment_index as f64 * segment_length;
-                (seg_start, 0.0, segment_length, bounds.size.height)
-            }
-            GroupKind::Vertical => {
-                let seg_start = segment_index as f64 * segment_length;
-                (
-                    0.0,
-                    bounds.size.height - seg_start - segment_length,
-                    bounds.size.width,
-                    segment_length,
-                )
-            }
-        };
-
-        CGRect::new(CGPoint::new(seg_x, seg_y), CGSize::new(seg_width, seg_height))
-    }
-
-    fn animate_selection_change(&self, _from_index: usize, to_index: usize) {
-        let (selected_layer, group_data, bounds) = {
-            let state = self.ivars().borrow();
-            let Some(selected_layer) = state.selected_layer.clone() else {
-                return;
-            };
-            let Some(group_data) = state.group_data.clone() else {
-                return;
-            };
-            let bounds = self.bounds();
-            (selected_layer, group_data, bounds)
-        };
-
-        let to_frame = offset_along(
-            Self::calculate_segment_frame(&group_data, bounds, to_index),
-            group_data.group_kind,
-            self.ivars().borrow().drag_offset(to_index, bounds),
-        );
-
-        selected_layer.setFrame(to_frame);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_tabs(count: usize) -> Vec<TabData> {
+        (0..count).map(|i| TabData::new(WindowId::new(1, i as u32))).collect()
+    }
 
     #[test]
     fn dragging_a_tab_moves_the_tabs_it_passes() {
@@ -1363,11 +1257,10 @@ mod tests {
         // Vertical bars lay out tabs top-to-bottom; AppKit y increases upward.
         let group = GroupDisplayData {
             group_kind: GroupKind::Vertical,
-            total_count: 3,
             selected_index: 0,
             frame: CGRect::ZERO,
             is_selected: true,
-            tabs: vec![],
+            tabs: test_tabs(3),
         };
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(24.0, 300.0));
         assert_eq!(tab_step(&group, bounds), -100.0);
@@ -1375,15 +1268,132 @@ mod tests {
     }
 
     #[test]
+    fn updating_with_changed_tabs_cancels_drag_and_snaps_pending_drop() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0));
+        let config = crate::config::Config::default();
+        let mut state = IndicatorState::new(
+            &config.settings.group_bars,
+            &config.settings.experimental.group_bars,
+        );
+        let group = |ids: &[u32], selected_index| GroupDisplayData {
+            group_kind: GroupKind::Horizontal,
+            selected_index,
+            frame: bounds,
+            is_selected: true,
+            tabs: ids.iter().map(|&id| TabData::new(WindowId::new(1, id))).collect(),
+        };
+
+        assert_eq!(state.set_group_data(group(&[1, 2, 3], 0)), UpdateKind::Animate);
+
+        // Updating with the same tab order preserves a pending drop.
+        state.drag = Some(TabDrag {
+            index: 0,
+            start: 50.0,
+            offset: Some(100.0),
+            target: 1,
+            dropped: true,
+        });
+        assert_eq!(state.set_group_data(group(&[1, 2, 3], 1)), UpdateKind::Animate);
+        assert!(state.drag.is_some());
+
+        // Updating with the reordered tab list clears the pending drop and snaps.
+        assert_eq!(state.set_group_data(group(&[2, 1, 3], 1)), UpdateKind::Snap);
+        assert!(state.drag.is_none());
+
+        // An active (not yet dropped) drag is cancelled without snapping when
+        // the tab list changes.
+        state.drag = Some(TabDrag {
+            index: 0,
+            start: 50.0,
+            offset: Some(40.0),
+            target: 0,
+            dropped: false,
+        });
+        assert_eq!(state.set_group_data(group(&[2, 1], 0)), UpdateKind::Animate);
+        assert!(state.drag.is_none());
+    }
+
+    #[test]
+    fn dragged_tab_layers_above_displaced_tabs() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0));
+        let mut config = crate::config::Config::default();
+        config.settings.experimental.group_bars.show_titles = true;
+        let parent_layer = CALayer::layer();
+        let mut state = IndicatorState::new(
+            &config.settings.group_bars,
+            &config.settings.experimental.group_bars,
+        );
+        state.group_data = Some(GroupDisplayData {
+            group_kind: GroupKind::Horizontal,
+            selected_index: 0,
+            frame: bounds,
+            is_selected: true,
+            tabs: vec![
+                TabData {
+                    id: WindowId::new(1, 1),
+                    title: Secret::new("One".to_string()),
+                    icon: None,
+                },
+                TabData {
+                    id: WindowId::new(1, 2),
+                    title: Secret::new("Two".to_string()),
+                    icon: None,
+                },
+            ],
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+
+        let z_positions = |state: &IndicatorState| {
+            let selected = state.selected_layer.as_ref().unwrap().zPosition();
+            let labels: Vec<_> = state
+                .label_layers
+                .iter()
+                .map(|l| (l.icon.zPosition(), l.title.zPosition()))
+                .collect();
+            (selected, labels)
+        };
+
+        // At rest, every layer sits at z = 0.
+        assert_eq!(z_positions(&state), (0.0, vec![(0.0, 0.0), (0.0, 0.0)]));
+
+        // Dragging the selected tab raises its highlight above other tabs'
+        // labels, and its own label above its highlight.
+        state.drag = Some(TabDrag {
+            index: 0,
+            start: 50.0,
+            offset: Some(60.0),
+            target: 1,
+            dropped: false,
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+        let (selected, labels) = z_positions(&state);
+        assert!(selected > labels[1].0 && selected > labels[1].1);
+        assert!(labels[0].0 > selected && labels[0].1 > selected);
+
+        // Dragging an unselected tab leaves the selected highlight at rest.
+        state.drag = Some(TabDrag {
+            index: 1,
+            start: 200.0,
+            offset: Some(-60.0),
+            target: 0,
+            dropped: false,
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+        let (selected, labels) = z_positions(&state);
+        assert_eq!(selected, 0.0);
+        assert!(labels[1].0 > selected && labels[1].1 > selected);
+        assert_eq!(labels[0], (0.0, 0.0));
+    }
+
+    #[test]
     fn narrow_tabs_have_no_close_button() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(400.0, 24.0));
         let group = |total_count| GroupDisplayData {
             group_kind: GroupKind::Horizontal,
-            total_count,
             selected_index: 0,
             frame: bounds,
             is_selected: true,
-            tabs: vec![],
+            tabs: test_tabs(total_count),
         };
         let close_button =
             |count| ClickableIndicatorView::close_button_frame(&group(count), bounds, 0);
@@ -1395,86 +1405,71 @@ mod tests {
     #[test]
     fn test_segment_click_detection() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 100.0));
-        let mtm =
-            MainThreadMarker::new().unwrap_or_else(|| unsafe { MainThreadMarker::new_unchecked() });
-        let config = crate::config::Config::default();
-        let settings = &config.settings;
-        let view = GroupIndicatorNSView::new(
-            bounds,
-            &settings.group_bars,
-            &settings.experimental.group_bars,
-            mtm,
-        );
-
-        let horizontal_group = GroupDisplayData {
-            group_kind: GroupKind::Horizontal,
-            total_count: 3,
-            selected_index: 1,
+        let group = |group_kind, total_count| GroupDisplayData {
+            group_kind,
+            selected_index: 0,
             frame: bounds,
             is_selected: true,
-            tabs: vec![],
+            tabs: test_tabs(total_count),
         };
 
-        // Test horizontal segments (each segment is 100px wide)
-        // Segment 0: x 0-100, Segment 1: x 100-200, Segment 2: x 200-300
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(50.0, 98.0), &horizontal_group),
-            Some(0)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(150.0, 98.0), &horizontal_group),
-            Some(1)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(250.0, 98.0), &horizontal_group),
-            Some(2)
-        );
-
-        // Test outside view bounds
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(50.0, -10.0), &horizontal_group),
-            None
-        );
-
-        let vertical_group = GroupDisplayData {
-            group_kind: GroupKind::Vertical,
-            total_count: 4,
-            selected_index: 2,
-            frame: bounds,
-            is_selected: true,
-            tabs: vec![],
+        // Horizontal segments are 100px wide, ordered left to right.
+        let horizontal = group(GroupKind::Horizontal, 3);
+        let hit = |x, y| {
+            ClickableIndicatorView::segment_at_point_static(
+                CGPoint::new(x, y),
+                &horizontal,
+                &bounds,
+            )
         };
+        assert_eq!(hit(50.0, 98.0), Some(0));
+        assert_eq!(hit(150.0, 98.0), Some(1));
+        assert_eq!(hit(250.0, 98.0), Some(2));
+        assert_eq!(hit(300.0, 98.0), Some(2)); // far edge
+        assert_eq!(hit(50.0, -10.0), None);
 
-        // Test vertical segments (each segment is 25px tall), which run from
-        // the top of the bar down while y increases upward.
-        // Segment 0: y 75-100, Segment 1: y 50-75, etc.
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 87.0), &vertical_group),
-            Some(0)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 62.0), &vertical_group),
-            Some(1)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 37.0), &vertical_group),
-            Some(2)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 12.0), &vertical_group),
-            Some(3)
-        );
-        assert_eq!(
-            view.segment_at_point(CGPoint::new(298.0, 0.0), &vertical_group),
-            Some(3)
-        );
+        // Vertical segments are 25px tall, ordered top to bottom (y is up).
+        let vertical = group(GroupKind::Vertical, 4);
+        let hit = |x, y| {
+            ClickableIndicatorView::segment_at_point_static(CGPoint::new(x, y), &vertical, &bounds)
+        };
+        assert_eq!(hit(298.0, 87.0), Some(0));
+        assert_eq!(hit(298.0, 62.0), Some(1));
+        assert_eq!(hit(298.0, 37.0), Some(2));
+        assert_eq!(hit(298.0, 12.0), Some(3));
+        assert_eq!(hit(298.0, 0.0), Some(3)); // far edge
+        assert_eq!(hit(-10.0, 50.0), None);
 
-        // Test outside bar area
-        // Test outside view bounds
         assert_eq!(
-            view.segment_at_point(CGPoint::new(-10.0, 50.0), &vertical_group),
+            ClickableIndicatorView::segment_at_point_static(
+                CGPoint::new(10.0, 10.0),
+                &group(GroupKind::Horizontal, 0),
+                &bounds,
+            ),
             None
         );
+    }
+
+    #[test]
+    fn hit_testing_matches_drawn_segments() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 120.0));
+        for kind in [GroupKind::Horizontal, GroupKind::Vertical] {
+            let data = GroupDisplayData {
+                group_kind: kind,
+                selected_index: 0,
+                frame: bounds,
+                is_selected: true,
+                tabs: test_tabs(5),
+            };
+            for index in 0..5 {
+                let frame = ClickableIndicatorView::calculate_segment_frame(&data, bounds, index);
+                assert_eq!(
+                    ClickableIndicatorView::segment_at_point_static(frame.mid(), &data, &bounds),
+                    Some(index),
+                    "{kind:?} segment {index}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1502,11 +1497,10 @@ mod tests {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(24.0, 300.0));
         let group = GroupDisplayData {
             group_kind: GroupKind::Vertical,
-            total_count: 3,
             selected_index: 0,
             frame: bounds,
             is_selected: true,
-            tabs: vec![],
+            tabs: test_tabs(3),
         };
         let segment =
             |y| ClickableIndicatorView::segment_along(CGPoint::new(12.0, y), &group, &bounds);

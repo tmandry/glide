@@ -10,8 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use glide_wm::config::GroupBarStyle;
+use glide_wm::sys::window_server::{WindowId, WindowServerId};
 use glide_wm::ui::group_bar::ColorExt;
-use glide_wm::ui::{GroupDisplayData, GroupIndicatorNSView, GroupKind, TabLabel};
+use glide_wm::ui::{GroupDisplayData, GroupIndicatorNSView, GroupKind, TabData};
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -196,16 +197,19 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
         content_view.addSubview(&stripe);
     }
     let icon = NSRunningApplication::currentApplication().icon();
-    let tabs = [
+    let tabs: Vec<_> = [
         "README.md — glide",
         "Liquid Glass - Apple Developer",
         "Terminal",
     ]
-    .map(|title| TabLabel {
+    .into_iter()
+    .enumerate()
+    .map(|(i, title)| TabData {
+        id: WindowId::with_wsid(1, WindowServerId(i as u32 + 1)).unwrap(),
         title: title.to_string().into(),
         icon: icon.clone(),
     })
-    .to_vec();
+    .collect();
     // The same bar on its side, as a stacked group shows it.
     let vertical_rect = NSRect::new(NSPoint::new(764.0, 420.0), NSSize::new(thickness, 540.0));
     for (group_kind, indicator_rect) in [
@@ -216,7 +220,6 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
             GroupIndicatorNSView::new(indicator_rect, &config, &experimental, mtm);
         indicator_view.update(GroupDisplayData {
             group_kind,
-            total_count: tabs.len(),
             selected_index: 0,
             frame: indicator_rect,
             is_selected: true,
@@ -239,7 +242,6 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
             let tab = group_data.tabs.remove(from);
             group_data.tabs.insert(to, tab);
             group_data.selected_index = to;
-            indicator.cancel_drag();
             indicator.update(group_data);
         }));
         content_view.addSubview(indicator_rc.borrow().view());
@@ -276,83 +278,81 @@ fn create_label(text: &str, y_position: f64, mtm: MainThreadMarker) -> Retained<
 fn create_demo_scenarios() -> Vec<(&'static str, GroupDisplayData)> {
     // Note: frame will be set later when we know the actual indicator rect
     let frame = CGRect::ZERO;
+    let demo_tabs = |count| {
+        (0..count)
+            .map(|i| TabData::new(WindowId::with_wsid(1, WindowServerId(i + 1)).unwrap()))
+            .collect()
+    };
 
     vec![
         (
             "Small horizontal group (3 tabs, middle selected) - Click any segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Horizontal,
-                total_count: 3,
                 selected_index: 1,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(3),
             },
         ),
         (
             "Small vertical group (4 windows, first selected) - Click any segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Vertical,
-                total_count: 4,
                 selected_index: 0,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(4),
             },
         ),
         (
             "Medium horizontal group (8 tabs, segment 4 selected) - Click any segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Horizontal,
-                total_count: 8,
                 selected_index: 4,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(8),
             },
         ),
         (
             "Large horizontal group (15 tabs, segment 7 selected) - Click any segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Horizontal,
-                total_count: 15,
                 selected_index: 7,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(15),
             },
         ),
         (
             "Large vertical group (12 windows, segment 3 selected) - Click any segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Vertical,
-                total_count: 12,
                 selected_index: 3,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(12),
             },
         ),
         (
             "Single item group (no separators) - Nothing to click!",
             GroupDisplayData {
                 group_kind: GroupKind::Horizontal,
-                total_count: 1,
                 selected_index: 0,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(1),
             },
         ),
         (
             "Two item vertical group (one separator) - Click either segment!",
             GroupDisplayData {
                 group_kind: GroupKind::Vertical,
-                total_count: 2,
                 selected_index: 1,
                 frame,
                 is_selected: true,
-                tabs: vec![],
+                tabs: demo_tabs(2),
             },
         ),
     ]
