@@ -1,0 +1,75 @@
+when:
+  - event: push
+    branch: [main]
+    tag: ["**"]
+  - event: manual
+
+engine: microvm
+image: nixos
+
+clone:
+  skip: true
+
+dependencies:
+  - git
+  - openssh
+
+steps:
+  - name: Sync main and tags to GitHub
+    command: |
+      set -euo pipefail
+
+      if [ -z "${GITHUB_DEPLOY_KEY:-}" ]; then
+        echo "GITHUB_DEPLOY_KEY secret is not set" >&2
+        exit 1
+      fi
+
+      ssh_dir="$HOME/.ssh"
+      mkdir -p "$ssh_dir"
+      chmod 700 "$ssh_dir"
+      printf '%s\n' "$GITHUB_DEPLOY_KEY" > "$ssh_dir/id_ed25519"
+      chmod 600 "$ssh_dir/id_ed25519"
+      # Official GitHub ED25519 host key
+      # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+      echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$ssh_dir/known_hosts"
+      chmod 644 "$ssh_dir/known_hosts"
+      export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+
+      git clone --bare "$TANGLED_REPO_URL" "$work/repo.git"
+      cd "$work/repo.git"
+      git remote add github git@github.com:tmandry/glide.git
+
+      if git rev-parse --verify -q refs/heads/main >/dev/null; then
+        local_main=$(git rev-parse refs/heads/main)
+        remote_main=$(git ls-remote github refs/heads/main | awk '{print $1}')
+        if [ "$local_main" = "$remote_main" ]; then
+          echo "main is already up to date ($local_main)"
+        elif [ -n "$remote_main" ]; then
+          git fetch github refs/heads/main:refs/remotes/github/main
+          if git merge-base --is-ancestor "$local_main" refs/remotes/github/main; then
+            echo "GitHub main ($remote_main) is already ahead of Tangled ($local_main); skipping"
+          else
+            git push github refs/heads/main:refs/heads/main
+          fi
+        else
+          git push github refs/heads/main:refs/heads/main
+        fi
+      fi
+
+      remote_tags=$(git ls-remote --tags github | awk '$2 !~ /\^\{\}$/ {print $2}')
+      missing_tags=()
+      while IFS= read -r tag; do
+        [ -z "$tag" ] && continue
+        if ! printf '%s\n' "$remote_tags" | grep -Fxq "$tag"; then
+          missing_tags+=("$tag:$tag")
+        fi
+      done < <(git for-each-ref --format='%(refname)' refs/tags)
+
+      if [ "${#missing_tags[@]}" -gt 0 ]; then
+        git push github "${missing_tags[@]}"
+      else
+        echo "all tags are already up to date"
+      fi

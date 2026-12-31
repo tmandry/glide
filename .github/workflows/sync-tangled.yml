@@ -1,0 +1,81 @@
+name: Sync to Tangled
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-tangled
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      TANGLED_REPO: git@tangled.org:tmandry.dev/glide
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync main and tags to Tangled
+        env:
+          TANGLED_SSH_KEY: ${{ secrets.TANGLED_SSH_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TANGLED_SSH_KEY" ]; then
+            echo "TANGLED_SSH_KEY secret is not set" >&2
+            exit 1
+          fi
+
+          ssh_dir="$RUNNER_TEMP/tangled-ssh"
+          mkdir -p "$ssh_dir"
+          chmod 700 "$ssh_dir"
+          printf '%s\n' "$TANGLED_SSH_KEY" > "$ssh_dir/id_ed25519"
+          chmod 600 "$ssh_dir/id_ed25519"
+          # Refresh with `ssh-keyscan -t ed25519 tangled.org` if Tangled rotates its knot host key.
+          echo "tangled.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII2UShEm/FFPmYZUizaPnIqOJuynoCQpcLhl5PPHd02n" > "$ssh_dir/known_hosts"
+          chmod 644 "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+
+          git remote add tangled "$TANGLED_REPO"
+
+          # Fetch origin's main explicitly so tag-push runs also see the current main tip.
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
+
+          local_main=$(git rev-parse refs/remotes/origin/main)
+          remote_main=$(git ls-remote tangled refs/heads/main | awk '{print $1}')
+          if [ "$local_main" = "$remote_main" ]; then
+            echo "main is already up to date ($local_main)"
+          elif [ -n "$remote_main" ]; then
+            git fetch tangled refs/heads/main:refs/remotes/tangled/main
+            if git merge-base --is-ancestor "$local_main" refs/remotes/tangled/main; then
+              echo "Tangled main ($remote_main) is already ahead of GitHub ($local_main); skipping"
+            else
+              git push tangled refs/remotes/origin/main:refs/heads/main
+            fi
+          else
+            git push tangled refs/remotes/origin/main:refs/heads/main
+          fi
+
+          remote_tags=$(git ls-remote --tags tangled | awk '$2 !~ /\^\{\}$/ {print $2}')
+          missing_tags=()
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            if ! printf '%s\n' "$remote_tags" | grep -Fxq "$tag"; then
+              missing_tags+=("$tag:$tag")
+            fi
+          done < <(git for-each-ref --format='%(refname)' refs/tags)
+
+          if [ "${#missing_tags[@]}" -gt 0 ]; then
+            git push tangled "${missing_tags[@]}"
+          else
+            echo "all tags are already up to date"
+          fi

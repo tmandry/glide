@@ -1,0 +1,63 @@
+when:
+  - event: push
+    branch: [main]
+  - event: pull_request
+    branch: [main]
+
+engine: microvm
+image: almalinux10
+
+environment:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: /workspace/repo/.cache/cargo
+  RUSTUP_HOME: /workspace/repo/.cache/rustup
+  CARGO_TARGET_DIR: /workspace/repo/.cache/target
+
+# Spindle's restore-cache step runs before `steps:` and requires `zstd`, which
+# the `almalinux10` microVM base image does not preinstall. Re-enable once the
+# image ships `zstd` (or if this workflow switches to `image: nixos`).
+# cache:
+#   - key: rustup
+#     when: always
+#     paths:
+#       - .cache/rustup
+#   - key: rust-check
+#     hash:
+#       - Cargo.lock
+#     fallback: true
+#     when: always
+#     paths:
+#       - .cache/cargo
+#       - .cache/target
+
+steps:
+  - name: Install toolchain
+    command: |
+      set -euo pipefail
+      pkgs=()
+      command -v gcc >/dev/null || pkgs+=(gcc)
+      command -v curl >/dev/null || pkgs+=(curl)
+      if [ "${#pkgs[@]}" -gt 0 ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+          dnf install -y "${pkgs[@]}"
+        else
+          sudo dnf install -y "${pkgs[@]}"
+        fi
+      fi
+      export PATH="$CARGO_HOME/bin:$PATH"
+      if ! command -v rustup >/dev/null; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+      fi
+      rustup update stable
+      rustup component add rustfmt --toolchain stable
+      rustup target add aarch64-apple-darwin --toolchain stable
+
+  - name: Formatting
+    command: |
+      export PATH="$CARGO_HOME/bin:$PATH"
+      cargo fmt --check --verbose
+
+  - name: Check
+    command: |
+      export PATH="$CARGO_HOME/bin:$PATH"
+      cargo check --verbose --locked --target aarch64-apple-darwin
