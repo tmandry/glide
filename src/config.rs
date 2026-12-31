@@ -717,6 +717,85 @@ mod tests {
     }
 
     #[test]
+    fn toggle_window_floating_key_options() {
+        use crate::actor::layout::{FloatingPlacement, FloatingPosition, FloatingSize};
+        let config = Config::parse(
+            r#"
+            [settings]
+            default_keys = false
+
+            [keys]
+            "Alt + A" = "toggle_window_floating"
+            "Alt + B" = { toggle_window_floating = { position = "center" } }
+            "Alt + C" = { toggle_window_floating = { position = "center", size = "50%" } }
+            "Alt + D" = { toggle_window_floating = { size = { width = "80%", height = "50%" } } }
+            "Alt + E" = { toggle_window_floating = { size = "100%" } }
+            "Alt + F" = { toggle_window_floating = { position = "last_floating", size = "last_floating" } }
+            "#,
+        )
+        .unwrap();
+        let placement = |key: &str| {
+            let (_, cmd) = config.keys.iter().find(|(hk, _)| hk.to_string() == key).unwrap();
+            match cmd {
+                WmCommand::ReactorCommand(ReactorCommand::Layout(
+                    LayoutCommand::ToggleWindowFloating(placement),
+                )) => *placement,
+                _ => panic!("unexpected command {cmd:?}"),
+            }
+        };
+        assert_eq!(placement("Alt + KeyA"), FloatingPlacement::default());
+        assert_eq!(
+            placement("Alt + KeyB"),
+            FloatingPlacement {
+                position: FloatingPosition::Center,
+                size: FloatingSize::LastFloating,
+            }
+        );
+        assert_eq!(
+            placement("Alt + KeyC"),
+            FloatingPlacement {
+                position: FloatingPosition::Center,
+                size: FloatingSize::Percent(0.5),
+            }
+        );
+        assert_eq!(
+            placement("Alt + KeyD"),
+            FloatingPlacement {
+                position: FloatingPosition::LastFloating,
+                size: FloatingSize::Percents { width: 0.8, height: 0.5 },
+            }
+        );
+        assert_eq!(
+            placement("Alt + KeyE"),
+            FloatingPlacement {
+                position: FloatingPosition::LastFloating,
+                size: FloatingSize::Percent(1.0),
+            }
+        );
+        assert_eq!(placement("Alt + KeyF"), FloatingPlacement::default());
+        for options in [
+            r#"size = "150%""#,
+            r#"size = "0%""#,
+            r#"size = "-0%""#,
+            r#"size = "-50%""#,
+            r#"size = "NaN%""#,
+            r#"size = "50""#,
+            "size = 0.5",
+            r#"size = "biggest""#,
+            r#"size = "last""#,
+            r#"size = { width = "50%" }"#,
+            r#"size = { width = "50%", height = "50%", depth = "50%" }"#,
+            r#"position = "top""#,
+            r#"position = "last""#,
+            r#"position = "center", align = "top""#,
+        ] {
+            let toml =
+                format!("[keys]\n\"Alt + H\" = {{ toggle_window_floating = {{ {options} }} }}");
+            assert!(Config::parse(&toml).is_err(), "{options}");
+        }
+    }
+
+    #[test]
     fn default_keys_false_excludes_default_bindings() {
         let config = Config::parse(
             r#"
