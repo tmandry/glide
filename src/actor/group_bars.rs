@@ -30,7 +30,7 @@ use crate::sys::app::{NSRunningApplicationExt, pid_t};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::window_server::WindowId;
 use crate::ui::group_bar::{
-    GroupDisplayData, GroupIndicatorNSView, GroupKind, SegmentClickCallback, TabLabel,
+    GroupDisplayData, GroupIndicatorNSView, GroupKind, SegmentClickCallback, TabData,
 };
 
 #[derive(Debug)]
@@ -193,13 +193,10 @@ impl GroupBars {
             return;
         }
         for indicator in self.indicators.values_mut().flat_map(|i| i.values_mut()) {
-            let Some(index) = indicator.windows.borrow().iter().position(|&w| w == wid) else {
-                continue;
-            };
             let Some(mut group_data) = indicator.view.group_data() else {
                 continue;
             };
-            if let Some(tab) = group_data.tabs.get_mut(index) {
+            if let Some(tab) = group_data.tabs.iter_mut().find(|tab| tab.id == wid) {
                 tab.title = title.clone();
                 indicator.view.update(group_data);
             }
@@ -237,18 +234,19 @@ impl GroupBars {
 
         let labels = &self.config.settings.experimental.group_bars;
         let (show_titles, show_icons) = (labels.show_titles, labels.show_icons);
-        let tabs = if show_titles || show_icons {
-            group
-                .windows
-                .iter()
-                .map(|wid| TabLabel {
-                    title: titles.get(wid).cloned().unwrap_or_default(),
-                    icon: show_icons.then(|| self.icon(wid.pid)).flatten(),
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        let tabs = group
+            .windows
+            .iter()
+            .map(|&id| TabData {
+                id,
+                title: if show_titles {
+                    titles.get(&id).cloned().unwrap_or_default()
+                } else {
+                    Secret::default()
+                },
+                icon: show_icons.then(|| self.icon(id.pid)).flatten(),
+            })
+            .collect();
 
         let space_indicators = self.indicators.entry(space_id).or_default();
         let indicator = space_indicators.entry(group.node_id).or_insert_with(|| {
@@ -296,13 +294,8 @@ impl GroupBars {
         if let Some(frame) = self.coordinate_converter.convert_rect(group.indicator_frame) {
             indicator.window.setFrame_display(frame, false);
         }
-        if *indicator.windows.borrow() != group.windows {
-            // The tab being dragged may have moved or gone.
-            indicator.view.cancel_drag();
-        }
         indicator.view.update(GroupDisplayData {
             group_kind,
-            total_count: group.windows.len(),
             selected_index: group.selected_index,
             frame: group.indicator_frame,
             is_selected: group.is_selected,
