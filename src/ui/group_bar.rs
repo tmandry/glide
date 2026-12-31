@@ -1309,6 +1309,77 @@ mod tests {
     }
 
     #[test]
+    fn dragged_tab_layers_above_displaced_tabs() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0));
+        let mut config = crate::config::Config::default();
+        config.settings.experimental.group_bars.show_titles = true;
+        let parent_layer = CALayer::layer();
+        let mut state = IndicatorState::new(
+            &config.settings.group_bars,
+            &config.settings.experimental.group_bars,
+        );
+        state.group_data = Some(GroupDisplayData {
+            group_kind: GroupKind::Horizontal,
+            total_count: 2,
+            selected_index: 0,
+            frame: bounds,
+            is_selected: true,
+            tabs: vec![
+                TabLabel {
+                    title: Secret::new("One".to_string()),
+                    icon: None,
+                },
+                TabLabel {
+                    title: Secret::new("Two".to_string()),
+                    icon: None,
+                },
+            ],
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+
+        let z_positions = |state: &IndicatorState| {
+            let selected = state.selected_layer.as_ref().unwrap().zPosition();
+            let labels: Vec<_> = state
+                .label_layers
+                .iter()
+                .map(|l| (l.icon.zPosition(), l.title.zPosition()))
+                .collect();
+            (selected, labels)
+        };
+
+        // At rest, every layer sits at z = 0.
+        assert_eq!(z_positions(&state), (0.0, vec![(0.0, 0.0), (0.0, 0.0)]));
+
+        // Dragging the selected tab raises its highlight above other tabs'
+        // labels, and its own label above its highlight.
+        state.drag = Some(TabDrag {
+            index: 0,
+            start: 50.0,
+            offset: Some(60.0),
+            target: 1,
+            dropped: false,
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+        let (selected, labels) = z_positions(&state);
+        assert!(selected > labels[1].0 && selected > labels[1].1);
+        assert!(labels[0].0 > selected && labels[0].1 > selected);
+
+        // Dragging an unselected tab leaves the selected highlight at rest.
+        state.drag = Some(TabDrag {
+            index: 1,
+            start: 200.0,
+            offset: Some(-60.0),
+            target: 0,
+            dropped: false,
+        });
+        state.update_layers(&parent_layer, bounds, 2.0);
+        let (selected, labels) = z_positions(&state);
+        assert_eq!(selected, 0.0);
+        assert!(labels[1].0 > selected && labels[1].1 > selected);
+        assert_eq!(labels[0], (0.0, 0.0));
+    }
+
+    #[test]
     fn narrow_tabs_have_no_close_button() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(400.0, 24.0));
         let group = |total_count| GroupDisplayData {
