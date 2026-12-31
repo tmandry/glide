@@ -13,11 +13,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send, sel};
+use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
@@ -93,11 +92,10 @@ const DRAGGED_LABEL_Z: f64 = 2.0;
 ///
 /// This view is a pure UI component that does not own the tab order. Dropping a
 /// tab notifies the owner via `move_callback` and optimistically holds the tab
-/// in its target slot (`dropped = Some(...)`) so it does not flash back to its
-/// old position while the owner applies the reorder asynchronously. Once the
-/// new order arrives, the owner calls `cancel_drag` and `update` to replace the
-/// display in place; if no reorder arrives within `DROP_TIMEOUT`, the view
-/// reverts to `group_data`.
+/// in its target slot (`dropped = true`) so it does not flash back to its old
+/// position while the owner applies the reorder asynchronously. Once the new
+/// order arrives, the owner calls `cancel_drag` and `update` to replace the
+/// display in place.
 struct TabDrag {
     index: usize,
     /// Where along the bar the press began.
@@ -106,13 +104,9 @@ struct TabDrag {
     offset: Option<f64>,
     /// Target index where the dragged tab will land.
     target: usize,
-    /// When the tab was dropped; `Some` while holding the optimistic order.
-    dropped: Option<Instant>,
+    /// Whether the tab has been dropped and is holding the optimistic order.
+    dropped: bool,
 }
-
-/// Time to hold a dropped tab in its target slot if `cancel_drag` is not
-/// called.
-const DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Compute the displacement of `index` while dragging `from` toward `to` by
 /// `offset`, shifting any passed tabs by `step`.
@@ -363,7 +357,7 @@ objc2::define_class!(
             let state = self.ivars().borrow();
             // Ignore clicks while a drop is pending; visual tab order may not
             // match `group_data` yet.
-            if state.drag.as_ref().is_some_and(|drag| drag.dropped.is_some()) {
+            if state.drag.as_ref().is_some_and(|drag| drag.dropped) {
                 return;
             }
             let Some(group_data) = &state.group_data else { return };
@@ -399,7 +393,7 @@ objc2::define_class!(
                     start,
                     offset: None,
                     target: segment_index,
-                    dropped: None,
+                    dropped: false,
                 });
             }
             if let Some(callback) = callback {
@@ -417,7 +411,7 @@ objc2::define_class!(
                 let (Some(drag), Some(group_data)) = (&mut state.drag, &state.group_data) else {
                     return;
                 };
-                if drag.dropped.is_some() {
+                if drag.dropped {
                     return;
                 }
                 let along = match group_data.group_kind {
@@ -451,7 +445,7 @@ objc2::define_class!(
             let mut state = self.ivars().borrow_mut();
             let state_ref = &mut *state;
             let Some(drag) = &mut state_ref.drag else { return };
-            if drag.dropped.is_some() {
+            if drag.dropped {
                 return;
             }
             let from = drag.index;
@@ -463,25 +457,17 @@ objc2::define_class!(
             let callback = state_ref.move_callback.clone().filter(|_| to != from);
             if callback.is_some() {
                 // Hold the dragged tab in its target slot until the caller
-                // calls `cancel_drag` and `update`, or `DROP_TIMEOUT` elapses.
+                // calls `cancel_drag` and `update`.
                 let slots = to as f64 - from as f64;
                 drag.offset = Some(slots * tab_step(group_data, bounds));
                 drag.target = to;
-                drag.dropped = Some(Instant::now());
+                drag.dropped = true;
             } else {
                 state_ref.drag = None;
             }
             drop(state);
             if let Some(callback) = callback {
                 self.update_layers_without_animating();
-                let _: () = unsafe {
-                    msg_send![
-                        self,
-                        performSelector: sel!(dropTimedOut),
-                        withObject: None::<&AnyObject>,
-                        afterDelay: DROP_TIMEOUT.as_secs_f64(),
-                    ]
-                };
                 callback(from, to);
             } else {
                 self.update_layers();
@@ -503,22 +489,6 @@ objc2::define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.set_hovered_index(None);
-        }
-
-        /// Revert a pending drop if the caller never called `cancel_drag`.
-        #[unsafe(method(dropTimedOut))]
-        fn drop_timed_out(&self) {
-            let mut state = self.ivars().borrow_mut();
-            let expired = state
-                .drag
-                .as_ref()
-                .and_then(|drag| drag.dropped)
-                .is_some_and(|at| at.elapsed() >= DROP_TIMEOUT);
-            if expired {
-                state.drag = None;
-                drop(state);
-                self.update_layers();
-            }
         }
     }
 );
@@ -893,7 +863,7 @@ impl GroupIndicatorNSView {
         let Some(drag) = self.view.ivars().borrow_mut().drag.take() else {
             return;
         };
-        if drag.dropped.is_some() {
+        if drag.dropped {
             // The bar already displays the dropped order; defer redrawing until
             // the next update and apply it without animation.
             self.view.ivars().borrow_mut().snap_next_update = true;
