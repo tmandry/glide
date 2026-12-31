@@ -419,7 +419,7 @@ impl State {
         &mut self,
         handle: AppThreadHandle,
         info: AppInfo,
-        _startup: Option<wm_controller::StartupToken>,
+        startup: Option<wm_controller::StartupToken>,
     ) -> InitResult {
         static IGNORE_APPS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
             const APPS: &[&str] = &[
@@ -442,7 +442,7 @@ impl State {
             return InitResult::Ignored;
         }
 
-        if !self.register_app_notifs(&info) {
+        if !self.register_app_notifs(&info, startup.is_some()) {
             info!(?self.pid, ?info, "Failed to register app notifications");
             return InitResult::Failed;
         }
@@ -498,7 +498,7 @@ impl State {
         InitResult::Initialized
     }
 
-    fn register_app_notifs(&mut self, info: &AppInfo) -> bool {
+    fn register_app_notifs(&mut self, info: &AppInfo, is_startup: bool) -> bool {
         // Some apps do not respond to AX requests on startup. For these we
         // implement exponential backoff with a timeout.
         const EXTENDED_TIMEOUT_PREFIXES: &[&str] = &[
@@ -515,8 +515,8 @@ impl State {
                 {
                     Duration::from_secs(60)
                 }
-
-                _ => Duration::from_secs(2),
+                _ if is_startup => Duration::from_secs(2),
+                _ => Duration::from_secs(10),
             };
         let mut sleep_dur = Duration::from_millis(20);
         let mut sleep = || {
