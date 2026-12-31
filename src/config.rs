@@ -731,6 +731,7 @@ mod tests {
             "Alt + D" = { toggle_window_floating = { size = { width = "80%", height = "50%" } } }
             "Alt + E" = { toggle_window_floating = { size = "current" } }
             "Alt + F" = { toggle_window_floating = { size = "100%" } }
+            "Alt + G" = { toggle_window_floating = { position = "last_floating", size = "last_floating" } }
             "#,
         )
         .unwrap();
@@ -748,7 +749,7 @@ mod tests {
             placement("Alt + KeyB"),
             FloatingPlacement {
                 position: FloatingPosition::Center,
-                size: FloatingSize::Last
+                size: FloatingSize::LastFloating,
             }
         );
         assert_eq!(
@@ -761,24 +762,25 @@ mod tests {
         assert_eq!(
             placement("Alt + KeyD"),
             FloatingPlacement {
-                position: FloatingPosition::Last,
+                position: FloatingPosition::LastFloating,
                 size: FloatingSize::Percents { width: 0.8, height: 0.5 },
             }
         );
         assert_eq!(
             placement("Alt + KeyE"),
             FloatingPlacement {
-                position: FloatingPosition::Last,
+                position: FloatingPosition::LastFloating,
                 size: FloatingSize::Current,
             }
         );
         assert_eq!(
             placement("Alt + KeyF"),
             FloatingPlacement {
-                position: FloatingPosition::Last,
+                position: FloatingPosition::LastFloating,
                 size: FloatingSize::Percent(1.0),
             }
         );
+        assert_eq!(placement("Alt + KeyG"), FloatingPlacement::default());
         for options in [
             r#"size = "150%""#,
             r#"size = "0%""#,
@@ -788,13 +790,15 @@ mod tests {
             r#"size = "50""#,
             "size = 0.5",
             r#"size = "biggest""#,
+            r#"size = "last""#,
             r#"size = { width = "50%" }"#,
             r#"size = { width = "50%", height = "50%", depth = "50%" }"#,
             r#"position = "top""#,
+            r#"position = "last""#,
             r#"position = "center", align = "top""#,
         ] {
             let toml =
-                format!("[keys]\n\"Alt + G\" = {{ toggle_window_floating = {{ {options} }} }}");
+                format!("[keys]\n\"Alt + H\" = {{ toggle_window_floating = {{ {options} }} }}");
             assert!(Config::parse(&toml).is_err(), "{options}");
         }
     }

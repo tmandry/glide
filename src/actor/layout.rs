@@ -102,7 +102,7 @@ pub struct FloatingPlacement {
 pub enum FloatingPosition {
     /// Where the window last floated.
     #[default]
-    Last,
+    LastFloating,
     /// Centered on the screen.
     Center,
 }
@@ -112,7 +112,7 @@ pub enum FloatingPosition {
 pub enum FloatingSize {
     /// The size the window last floated at.
     #[default]
-    Last,
+    LastFloating,
     /// The size of the window's tile.
     Current,
     /// A percentage of the screen's width and height, e.g. `"50%"`.
@@ -888,7 +888,7 @@ impl LayoutManager {
                 CGSize::new(screen.size.width * width, screen.size.height * height)
             };
             let size = match placement.size {
-                FloatingSize::Last => last?.size,
+                FloatingSize::LastFloating => last?.size,
                 FloatingSize::Current => {
                     let (_, tile) = self
                         .tree
@@ -905,7 +905,7 @@ impl LayoutManager {
                 size.height.min(screen.size.height),
             );
             let origin = match placement.position {
-                FloatingPosition::Last => {
+                FloatingPosition::LastFloating => {
                     let origin = last?.origin;
                     let max = CGPoint::new(
                         (screen.max().x - size.width).max(screen.min().x),
@@ -2381,7 +2381,7 @@ mod tests {
         // A larger size at the last position is kept on the screen.
         toggle(FloatingPlacement::default());
         let larger = FloatingPlacement {
-            position: FloatingPosition::Last,
+            position: FloatingPosition::LastFloating,
             size: FloatingSize::Percent(0.8),
         };
         assert_eq!(toggle(larger), vec![(wid, rect(200, 160, 800, 640))]);
@@ -2390,7 +2390,7 @@ mod tests {
         toggle(FloatingPlacement::default());
         let center_last = FloatingPlacement {
             position: FloatingPosition::Center,
-            size: FloatingSize::Last,
+            size: FloatingSize::LastFloating,
         };
         assert_eq!(toggle(center_last), vec![(wid, rect(100, 80, 800, 640))]);
     }
@@ -2398,7 +2398,7 @@ mod tests {
     #[test]
     fn layout_command_ron_round_trip() {
         let sizes = [
-            FloatingSize::Last,
+            FloatingSize::LastFloating,
             FloatingSize::Current,
             FloatingSize::Percent(0.5),
             FloatingSize::Percents { width: 0.8, height: 0.25 },
@@ -2407,7 +2407,7 @@ mod tests {
             LayoutCommand::NextLayout,
             LayoutCommand::MoveFocus(Direction::Left),
         ];
-        for position in [FloatingPosition::Last, FloatingPosition::Center] {
+        for position in [FloatingPosition::LastFloating, FloatingPosition::Center] {
             for size in sizes {
                 commands.push(LayoutCommand::ToggleWindowFloating(FloatingPlacement {
                     position,
@@ -2459,7 +2459,7 @@ mod tests {
         toggle(FloatingPlacement::default());
 
         let full = FloatingPlacement {
-            position: FloatingPosition::Last,
+            position: FloatingPosition::LastFloating,
             size: FloatingSize::Percent(1.0),
         };
         let frames = toggle(full);
