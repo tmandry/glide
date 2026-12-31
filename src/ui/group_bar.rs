@@ -245,6 +245,27 @@ pub struct IndicatorState {
 }
 
 impl IndicatorState {
+    fn new(config: &GroupBars, experimental: &GroupBarsExperimental) -> Self {
+        Self {
+            config: config.clone(),
+            experimental: experimental.clone(),
+            backdrop: None,
+            group_data: None,
+            background_layer: None,
+            separator_layers: Vec::new(),
+            selected_layer: None,
+            label_layers: Vec::new(),
+            close_button: None,
+            hover_layer: None,
+            hovered_index: None,
+            drag: None,
+            snap_next_update: false,
+            click_callback: None,
+            close_callback: None,
+            move_callback: None,
+        }
+    }
+
     /// Drag displacement for the tab at `index`.
     fn drag_offset(&self, index: usize, bounds: CGRect) -> f64 {
         match (&self.drag, &self.group_data) {
@@ -639,60 +660,8 @@ impl ClickableIndicatorView {
 
     /// Highlights the hovered tab of a labeled bar and shows its close button.
     fn update_hover_layers(&self) {
-        let bounds = self.bounds();
         let Some(parent_layer) = self.layer() else { return };
-        let mut state = self.ivars().borrow_mut();
-        let state = &mut *state;
-        let hovered =
-            state
-                .group_data
-                .as_ref()
-                .zip(state.hovered_index)
-                .filter(|(group_data, index)| {
-                    state.experimental.shows_labels()
-                        && *index < group_data.total_count
-                        && !state.is_dragging()
-                });
-        let close_frame = hovered
-            .and_then(|(group_data, index)| Self::close_button_frame(group_data, bounds, index));
-        // Jump straight to the hovered tab rather than sliding between tabs.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        match close_frame {
-            Some(frame) => {
-                state
-                    .close_button
-                    .get_or_insert_with(|| CloseButton::new(&parent_layer))
-                    .update(frame, &state.experimental);
-            }
-            None => {
-                if let Some(button) = &state.close_button {
-                    button.square.setHidden(true);
-                }
-            }
-        }
-        match hovered {
-            Some((group_data, index)) => {
-                // The selected tab is already highlighted.
-                let highlight = index != group_data.selected_index;
-                let hover_layer = state.hover_layer.get_or_insert_with(|| {
-                    let layer = CALayer::layer();
-                    // Below the labels, above the bar's background.
-                    parent_layer.insertSublayer_above(&layer, state.background_layer.as_deref());
-                    layer
-                });
-                hover_layer.setFrame(Self::calculate_segment_frame(group_data, bounds, index));
-                let hover_color = state.experimental.hover_color.to_nscolor();
-                hover_layer.setBackgroundColor(Some(&hover_color.CGColor()));
-                hover_layer.setHidden(!highlight);
-            }
-            None => {
-                if let Some(layer) = &state.hover_layer {
-                    layer.setHidden(true);
-                }
-            }
-        }
-        CATransaction::commit();
+        self.ivars().borrow_mut().update_hover_layers(&parent_layer, self.bounds());
     }
 
     fn segment_at_point_static(
@@ -731,24 +700,7 @@ impl GroupIndicatorNSView {
         experimental: &GroupBarsExperimental,
         mtm: MainThreadMarker,
     ) -> Self {
-        let state = IndicatorState {
-            config: config.clone(),
-            experimental: experimental.clone(),
-            backdrop: None,
-            group_data: None,
-            background_layer: None,
-            separator_layers: Vec::new(),
-            selected_layer: None,
-            label_layers: Vec::new(),
-            close_button: None,
-            hover_layer: None,
-            hovered_index: None,
-            click_callback: None,
-            close_callback: None,
-            drag: None,
-            snap_next_update: false,
-            move_callback: None,
-        };
+        let state = IndicatorState::new(config, experimental);
         let view = ClickableIndicatorView::alloc(mtm).set_ivars(RefCell::new(state));
         // The view fills `root`, which takes `frame`.
         let bounds = CGRect::new(CGPoint::ZERO, frame.size);
@@ -956,308 +908,16 @@ impl ClickableIndicatorView {
 
     /// Clear all layers
     fn clear_layers(&self) {
-        unsafe {
-            if let Some(parent_layer) = self.layer() {
-                if let Some(sublayers) = parent_layer.sublayers() {
-                    // Convert to vec before iterating to avoid mutation panic.
-                    for sublayer in sublayers.to_vec() {
-                        sublayer.removeFromSuperlayer();
-                    }
-                }
-            }
-        }
-
-        let mut state = self.ivars().borrow_mut();
-        state.background_layer = None;
-        state.separator_layers.clear();
-        state.selected_layer = None;
-        state.label_layers.clear();
-        state.close_button = None;
-        state.hover_layer = None;
+        self.ivars().borrow_mut().clear_layers(self.layer().as_deref());
     }
 
     /// Update the layer structure to match current group data
     fn update_layers(&self) {
-        let group_data = match self.ivars().borrow().group_data.clone() {
-            Some(data) => data,
-            None => {
-                self.clear_layers();
-                return;
-            }
+        let Some(parent_layer) = self.layer() else {
+            return;
         };
-
-        let bounds = self.bounds();
-
-        let parent_layer = match self.layer() {
-            Some(layer) => layer,
-            None => return,
-        };
-
-        // Ensure we have the right number of separator layers
-        self.ensure_separator_layers(group_data.total_count);
-
-        self.update_background_layer(&parent_layer, &group_data, bounds);
-        self.update_separator_layers(&parent_layer, &group_data, bounds);
-        self.update_selected_layer(&parent_layer, &group_data, bounds);
-        self.update_label_layers(&parent_layer, &group_data, bounds);
-        self.update_hover_layers();
-    }
-
-    /// Lays out the icon and title of each tab.
-    fn update_label_layers(
-        &self,
-        parent_layer: &CALayer,
-        group_data: &GroupDisplayData,
-        bounds: CGRect,
-    ) {
         let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
-        let mut state = self.ivars().borrow_mut();
-        let show_titles = state.experimental.show_titles;
-        let show_icons = state.experimental.show_icons;
-        let wanted = if state.experimental.shows_labels() {
-            group_data.tabs.len().min(group_data.total_count)
-        } else {
-            0
-        };
-        while state.label_layers.len() > wanted {
-            state.label_layers.pop().unwrap().remove();
-        }
-        while state.label_layers.len() < wanted {
-            state.label_layers.push(LabelLayers::new(parent_layer));
-        }
-
-        let group_kind = group_data.group_kind;
-        let LabelMetrics { font_size, side, line_height } = LabelMetrics::new(group_kind, bounds);
-        let title_transform = match group_kind {
-            GroupKind::Horizontal => CGAffineTransform {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: 0.0,
-                ty: 0.0,
-            },
-            // A quarter turn clockwise, so the title reads from the top down.
-            GroupKind::Vertical => CGAffineTransform {
-                a: 0.0,
-                b: -1.0,
-                c: 1.0,
-                d: 0.0,
-                tx: 0.0,
-                ty: 0.0,
-            },
-        };
-        let regular = NSFont::systemFontOfSize(font_size);
-        let bold = NSFont::boldSystemFontOfSize(font_size);
-        let text_color = state.experimental.text_color;
-        let inactive_text_color = state.experimental.inactive_text_color;
-
-        for (index, (layers, tab)) in state.label_layers.iter().zip(&group_data.tabs).enumerate() {
-            let is_active = index == group_data.selected_index;
-            let segment = offset_along(
-                Self::calculate_segment_frame(group_data, bounds, index),
-                group_kind,
-                state.drag_offset(index, bounds),
-            );
-            let z_position = if state.is_dragged(index) {
-                DRAGGED_LABEL_Z
-            } else {
-                0.0
-            };
-            layers.icon.setZPosition(z_position);
-            layers.title.setZPosition(z_position);
-            let layout = LabelLayout::new(group_kind, segment, side);
-
-            let icon = tab.icon.as_ref().filter(|_| show_icons).zip(layout.icon);
-            layers.icon.setHidden(icon.is_none());
-            if let Some((icon, frame)) = icon {
-                layers.icon.setFrame(frame);
-                // SAFETY: CALayer accepts an NSImage as its contents.
-                unsafe { layers.icon.setContents(Some(icon.as_ref() as &AnyObject)) };
-                layers.icon.setOpacity(if is_active { 1.0 } else { 0.7 });
-            }
-
-            layers.title.setHidden(!show_titles);
-            if show_titles {
-                layers.title.setBounds(CGRect::new(
-                    CGPoint::ZERO,
-                    CGSize::new(layout.title_length, line_height),
-                ));
-                layers.title.setPosition(segment.mid());
-                layers.title.setAffineTransform(title_transform);
-                let title = NSString::from_str(tab.title.expose_secret());
-                // SAFETY: NSString is toll-free bridged with CFString, which
-                // this property accepts.
-                unsafe { layers.title.setString(Some(&title)) };
-                set_font(&layers.title, if is_active { &bold } else { &regular });
-                layers.title.setFontSize(font_size);
-                let color = if is_active {
-                    text_color
-                } else {
-                    inactive_text_color
-                };
-                layers.title.setForegroundColor(Some(&color.to_nscolor().CGColor()));
-                layers.title.setContentsScale(scale);
-            }
-        }
-    }
-
-    /// Ensure we have the correct number of separator layers
-    fn ensure_separator_layers(&self, total_count: usize) {
-        // We need (total_count - 1) separators between segments
-        let needed_count = if total_count > 1 { total_count - 1 } else { 0 };
-
-        let mut state = self.ivars().borrow_mut();
-
-        // Remove excess layers
-        while state.separator_layers.len() > needed_count {
-            if let Some(layer) = state.separator_layers.pop() {
-                layer.removeFromSuperlayer();
-            }
-        }
-
-        // Add missing layers
-        while state.separator_layers.len() < needed_count {
-            let layer = CALayer::layer();
-            state.separator_layers.push(layer);
-        }
-    }
-
-    fn update_background_layer(
-        &self,
-        parent_layer: &CALayer,
-        group_data: &GroupDisplayData,
-        bounds: CGRect,
-    ) {
-        let mut state = self.ivars().borrow_mut();
-
-        let background_layer = if let Some(existing) = &state.background_layer {
-            existing.clone()
-        } else {
-            let layer = CALayer::layer();
-            parent_layer.addSublayer(&layer);
-            state.background_layer = Some(layer.clone());
-            layer
-        };
-
-        // Use full view bounds for the background layer
-        background_layer.setFrame(bounds);
-
-        // Update appearance
-        let bg_color = if group_data.is_selected {
-            state.config.background_color
-        } else {
-            state.config.inactive_background_color
-        };
-        let paint_background = match &state.backdrop {
-            Some(backdrop) => {
-                backdrop.set_appearance(corner_radius(&state.config, bounds), &bg_color)
-            }
-            None => true,
-        };
-        let border_color = state.config.border_color.to_nscolor();
-        background_layer.setBackgroundColor(
-            paint_background.then(|| bg_color.to_nscolor().CGColor()).as_deref(),
-        );
-        background_layer.setBorderColor(Some(&border_color.CGColor()));
-        background_layer.setBorderWidth(state.config.border_width);
-
-        // Also update the mask here.
-        if let Some(mask) = parent_layer.mask() {
-            mask.setFrame(bounds);
-            mask.setCornerRadius(corner_radius(&state.config, bounds));
-            mask.setBackgroundColor(Some(&NSColor::whiteColor().CGColor()));
-        }
-    }
-
-    fn update_separator_layers(
-        &self,
-        parent_layer: &CALayer,
-        group_data: &GroupDisplayData,
-        bounds: CGRect,
-    ) {
-        if group_data.total_count <= 1 {
-            return;
-        }
-
-        let segment_length = match group_data.group_kind {
-            GroupKind::Horizontal => bounds.size.width / group_data.total_count as f64,
-            GroupKind::Vertical => bounds.size.height / group_data.total_count as f64,
-        };
-
-        let state = self.ivars().borrow();
-        let separator_color = state.config.border_color.to_nscolor().CGColor();
-        for (index, layer) in state.separator_layers.iter().enumerate() {
-            // Calculate separator position (between segments)
-            let separator_pos = (index + 1) as f64 * segment_length;
-
-            let (sep_x, sep_y, sep_width, sep_height) = match group_data.group_kind {
-                GroupKind::Horizontal => {
-                    // Vertical line separators
-                    (separator_pos - 0.5, 0.0, 1.0, bounds.size.height)
-                }
-                GroupKind::Vertical => {
-                    // Horizontal line separators
-                    (0.0, separator_pos - 0.5, bounds.size.width, 1.0)
-                }
-            };
-
-            layer.setFrame(CGRect::new(
-                CGPoint::new(sep_x, sep_y),
-                CGSize::new(sep_width, sep_height),
-            ));
-
-            layer.setBackgroundColor(Some(&separator_color));
-
-            // Ensure layer is added to parent
-            if layer.superlayer().is_none() {
-                parent_layer.addSublayer(layer);
-            }
-        }
-    }
-
-    fn update_selected_layer(
-        &self,
-        parent_layer: &CALayer,
-        group_data: &GroupDisplayData,
-        bounds: CGRect,
-    ) {
-        if group_data.total_count == 0 {
-            return;
-        }
-
-        let selected_layer = {
-            let mut state = self.ivars().borrow_mut();
-
-            if let Some(existing) = &state.selected_layer {
-                existing.clone()
-            } else {
-                let layer = CALayer::layer();
-                parent_layer.addSublayer(&layer);
-                state.selected_layer = Some(layer.clone());
-                layer
-            }
-        };
-
-        let (segment_frame, is_dragged, selected_color) = {
-            let state = self.ivars().borrow();
-            let segment_frame = offset_along(
-                Self::calculate_segment_frame(group_data, bounds, group_data.selected_index),
-                group_data.group_kind,
-                state.drag_offset(group_data.selected_index, bounds),
-            );
-            let is_dragged = state.is_dragged(group_data.selected_index);
-            let selected_color = if group_data.is_selected {
-                state.config.selected_color.to_nscolor()
-            } else {
-                state.config.inactive_selected_color.to_nscolor()
-            };
-            (segment_frame, is_dragged, selected_color)
-        };
-
-        selected_layer.setFrame(segment_frame);
-        selected_layer.setZPosition(if is_dragged { DRAGGED_SELECTED_Z } else { 0.0 });
-        selected_layer.setBackgroundColor(Some(&selected_color.CGColor()));
+        self.ivars().borrow_mut().update_layers(&parent_layer, self.bounds(), scale);
     }
 
     fn calculate_segment_frame(
@@ -1309,6 +969,310 @@ impl ClickableIndicatorView {
         );
 
         selected_layer.setFrame(to_frame);
+    }
+}
+
+impl IndicatorState {
+    fn clear_layers(&mut self, parent_layer: Option<&CALayer>) {
+        unsafe {
+            if let Some(parent_layer) = parent_layer {
+                if let Some(sublayers) = parent_layer.sublayers() {
+                    // Convert to vec before iterating to avoid mutation panic.
+                    for sublayer in sublayers.to_vec() {
+                        sublayer.removeFromSuperlayer();
+                    }
+                }
+            }
+        }
+
+        self.background_layer = None;
+        self.separator_layers.clear();
+        self.selected_layer = None;
+        self.label_layers.clear();
+        self.close_button = None;
+        self.hover_layer = None;
+    }
+
+    fn update_layers(&mut self, parent_layer: &CALayer, bounds: CGRect, scale: f64) {
+        let Some(group_data) = self.group_data.clone() else {
+            self.clear_layers(Some(parent_layer));
+            return;
+        };
+
+        self.ensure_separator_layers(group_data.total_count);
+        self.update_background_layer(parent_layer, &group_data, bounds);
+        self.update_separator_layers(parent_layer, &group_data, bounds);
+        self.update_selected_layer(parent_layer, &group_data, bounds);
+        self.update_label_layers(parent_layer, &group_data, bounds, scale);
+        self.update_hover_layers(parent_layer, bounds);
+    }
+
+    fn update_hover_layers(&mut self, parent_layer: &CALayer, bounds: CGRect) {
+        let hovered =
+            self.group_data.as_ref().zip(self.hovered_index).filter(|(group_data, index)| {
+                self.experimental.shows_labels()
+                    && *index < group_data.total_count
+                    && !self.is_dragging()
+            });
+        let close_frame = hovered.and_then(|(group_data, index)| {
+            ClickableIndicatorView::close_button_frame(group_data, bounds, index)
+        });
+        // Jump straight to the hovered tab rather than sliding between tabs.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        match close_frame {
+            Some(frame) => {
+                self.close_button
+                    .get_or_insert_with(|| CloseButton::new(parent_layer))
+                    .update(frame, &self.experimental);
+            }
+            None => {
+                if let Some(button) = &self.close_button {
+                    button.square.setHidden(true);
+                }
+            }
+        }
+        match hovered {
+            Some((group_data, index)) => {
+                // The selected tab is already highlighted.
+                let highlight = index != group_data.selected_index;
+                let hover_layer = self.hover_layer.get_or_insert_with(|| {
+                    let layer = CALayer::layer();
+                    // Below the labels, above the bar's background.
+                    parent_layer.insertSublayer_above(&layer, self.background_layer.as_deref());
+                    layer
+                });
+                hover_layer.setFrame(ClickableIndicatorView::calculate_segment_frame(
+                    group_data, bounds, index,
+                ));
+                let hover_color = self.experimental.hover_color.to_nscolor();
+                hover_layer.setBackgroundColor(Some(&hover_color.CGColor()));
+                hover_layer.setHidden(!highlight);
+            }
+            None => {
+                if let Some(layer) = &self.hover_layer {
+                    layer.setHidden(true);
+                }
+            }
+        }
+        CATransaction::commit();
+    }
+
+    /// Lay out the icon and title of each tab.
+    fn update_label_layers(
+        &mut self,
+        parent_layer: &CALayer,
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+        scale: f64,
+    ) {
+        let show_titles = self.experimental.show_titles;
+        let show_icons = self.experimental.show_icons;
+        let wanted = if self.experimental.shows_labels() {
+            group_data.tabs.len().min(group_data.total_count)
+        } else {
+            0
+        };
+        while self.label_layers.len() > wanted {
+            self.label_layers.pop().unwrap().remove();
+        }
+        while self.label_layers.len() < wanted {
+            self.label_layers.push(LabelLayers::new(parent_layer));
+        }
+
+        let group_kind = group_data.group_kind;
+        let LabelMetrics { font_size, side, line_height } = LabelMetrics::new(group_kind, bounds);
+        let title_transform = match group_kind {
+            GroupKind::Horizontal => CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+            // A quarter turn clockwise, so the title reads from the top down.
+            GroupKind::Vertical => CGAffineTransform {
+                a: 0.0,
+                b: -1.0,
+                c: 1.0,
+                d: 0.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        };
+        let regular = NSFont::systemFontOfSize(font_size);
+        let bold = NSFont::boldSystemFontOfSize(font_size);
+        let text_color = self.experimental.text_color;
+        let inactive_text_color = self.experimental.inactive_text_color;
+
+        for (index, (layers, tab)) in self.label_layers.iter().zip(&group_data.tabs).enumerate() {
+            let is_active = index == group_data.selected_index;
+            let segment = offset_along(
+                ClickableIndicatorView::calculate_segment_frame(group_data, bounds, index),
+                group_kind,
+                self.drag_offset(index, bounds),
+            );
+            let z_position = if self.is_dragged(index) {
+                DRAGGED_LABEL_Z
+            } else {
+                0.0
+            };
+            layers.icon.setZPosition(z_position);
+            layers.title.setZPosition(z_position);
+            let layout = LabelLayout::new(group_kind, segment, side);
+
+            let icon = tab.icon.as_ref().filter(|_| show_icons).zip(layout.icon);
+            layers.icon.setHidden(icon.is_none());
+            if let Some((icon, frame)) = icon {
+                layers.icon.setFrame(frame);
+                // SAFETY: CALayer accepts an NSImage as its contents.
+                unsafe { layers.icon.setContents(Some(icon.as_ref() as &AnyObject)) };
+                layers.icon.setOpacity(if is_active { 1.0 } else { 0.7 });
+            }
+
+            layers.title.setHidden(!show_titles);
+            if show_titles {
+                layers.title.setBounds(CGRect::new(
+                    CGPoint::ZERO,
+                    CGSize::new(layout.title_length, line_height),
+                ));
+                layers.title.setPosition(segment.mid());
+                layers.title.setAffineTransform(title_transform);
+                let title = NSString::from_str(tab.title.expose_secret());
+                // SAFETY: NSString is toll-free bridged with CFString, which
+                // this property accepts.
+                unsafe { layers.title.setString(Some(&title)) };
+                set_font(&layers.title, if is_active { &bold } else { &regular });
+                layers.title.setFontSize(font_size);
+                let color = if is_active {
+                    text_color
+                } else {
+                    inactive_text_color
+                };
+                layers.title.setForegroundColor(Some(&color.to_nscolor().CGColor()));
+                layers.title.setContentsScale(scale);
+            }
+        }
+    }
+
+    fn ensure_separator_layers(&mut self, total_count: usize) {
+        let needed_count = total_count.saturating_sub(1);
+        while self.separator_layers.len() > needed_count {
+            if let Some(layer) = self.separator_layers.pop() {
+                layer.removeFromSuperlayer();
+            }
+        }
+        while self.separator_layers.len() < needed_count {
+            self.separator_layers.push(CALayer::layer());
+        }
+    }
+
+    fn update_background_layer(
+        &mut self,
+        parent_layer: &CALayer,
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+    ) {
+        let background_layer = self.background_layer.get_or_insert_with(|| {
+            let layer = CALayer::layer();
+            parent_layer.addSublayer(&layer);
+            layer
+        });
+        background_layer.setFrame(bounds);
+
+        let bg_color = if group_data.is_selected {
+            self.config.background_color
+        } else {
+            self.config.inactive_background_color
+        };
+        let paint_background = match &self.backdrop {
+            Some(backdrop) => {
+                backdrop.set_appearance(corner_radius(&self.config, bounds), &bg_color)
+            }
+            None => true,
+        };
+        let border_color = self.config.border_color.to_nscolor();
+        background_layer.setBackgroundColor(
+            paint_background.then(|| bg_color.to_nscolor().CGColor()).as_deref(),
+        );
+        background_layer.setBorderColor(Some(&border_color.CGColor()));
+        background_layer.setBorderWidth(self.config.border_width);
+
+        if let Some(mask) = parent_layer.mask() {
+            mask.setFrame(bounds);
+            mask.setCornerRadius(corner_radius(&self.config, bounds));
+            mask.setBackgroundColor(Some(&NSColor::whiteColor().CGColor()));
+        }
+    }
+
+    fn update_separator_layers(
+        &self,
+        parent_layer: &CALayer,
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+    ) {
+        if group_data.total_count <= 1 {
+            return;
+        }
+
+        let segment_length = match group_data.group_kind {
+            GroupKind::Horizontal => bounds.size.width / group_data.total_count as f64,
+            GroupKind::Vertical => bounds.size.height / group_data.total_count as f64,
+        };
+
+        let separator_color = self.config.border_color.to_nscolor().CGColor();
+        for (index, layer) in self.separator_layers.iter().enumerate() {
+            let separator_pos = (index + 1) as f64 * segment_length;
+            let (sep_x, sep_y, sep_width, sep_height) = match group_data.group_kind {
+                GroupKind::Horizontal => (separator_pos - 0.5, 0.0, 1.0, bounds.size.height),
+                GroupKind::Vertical => (0.0, separator_pos - 0.5, bounds.size.width, 1.0),
+            };
+            layer.setFrame(CGRect::new(
+                CGPoint::new(sep_x, sep_y),
+                CGSize::new(sep_width, sep_height),
+            ));
+            layer.setBackgroundColor(Some(&separator_color));
+            if layer.superlayer().is_none() {
+                parent_layer.addSublayer(layer);
+            }
+        }
+    }
+
+    fn update_selected_layer(
+        &mut self,
+        parent_layer: &CALayer,
+        group_data: &GroupDisplayData,
+        bounds: CGRect,
+    ) {
+        if group_data.total_count == 0 {
+            return;
+        }
+
+        let segment_frame = offset_along(
+            ClickableIndicatorView::calculate_segment_frame(
+                group_data,
+                bounds,
+                group_data.selected_index,
+            ),
+            group_data.group_kind,
+            self.drag_offset(group_data.selected_index, bounds),
+        );
+        let is_dragged = self.is_dragged(group_data.selected_index);
+        let selected_color = if group_data.is_selected {
+            self.config.selected_color.to_nscolor()
+        } else {
+            self.config.inactive_selected_color.to_nscolor()
+        };
+
+        let selected_layer = self.selected_layer.get_or_insert_with(|| {
+            let layer = CALayer::layer();
+            parent_layer.addSublayer(&layer);
+            layer
+        });
+        selected_layer.setFrame(segment_frame);
+        selected_layer.setZPosition(if is_dragged { DRAGGED_SELECTED_Z } else { 0.0 });
+        selected_layer.setBackgroundColor(Some(&selected_color.CGColor()));
     }
 }
 
