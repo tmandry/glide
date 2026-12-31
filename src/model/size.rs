@@ -492,7 +492,7 @@ impl<'a, 'out> Visitor<'a, 'out> {
         match info.kind {
             Tabbed | Stacked => {
                 let (group_frame, indicator_frame) =
-                    size_with_group_indicator(rect, info.kind, &self.config.settings.group_bars);
+                    size_with_group_indicator(rect, info.kind, &self.config.settings);
 
                 let has_fullscreen_descendant = self
                     .fullscreen_nodes
@@ -654,15 +654,16 @@ impl<'a, 'out> Visitor<'a, 'out> {
 fn size_with_group_indicator(
     rect: CGRect,
     container_kind: ContainerKind,
-    config: &crate::config::GroupBars,
+    settings: &crate::config::Settings,
 ) -> (CGRect, Option<CGRect>) {
     use crate::config::{HorizontalPlacement, VerticalPlacement};
 
+    let config = &settings.group_bars;
     if !config.enable {
         return (rect, None);
     }
 
-    let thickness = config.thickness;
+    let thickness = settings.group_bar_thickness();
     let CGRect { origin, size } = rect;
     // The bar and the gap between it and the group's windows, limited to the
     // space the group has along the bar's axis.
@@ -1052,6 +1053,45 @@ mod tests {
                 (WindowId::new(1, 1), rect(0, 1000, 1000, 0)),
                 (WindowId::new(2, 1), rect(1000, 0, 0, 1000)),
             ]
+        );
+    }
+
+    #[test]
+    fn it_makes_labeled_indicators_thicker() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let tabbed = tree.add_container(root, ContainerKind::Tabbed);
+        tree.add_window_under(layout, tabbed, WindowId::new(1, 1));
+
+        let screen = rect(0, 0, 1000, 1000);
+        let mut config = Config::default();
+        let layout_with = |config: &Config| {
+            let (frames, groups) = tree.calculate_layout_and_groups(layout, screen, config);
+            (groups[0].indicator_frame, frames[0].1)
+        };
+        assert_eq!(
+            layout_with(&config),
+            (rect(0, 0, 1000, 6), rect(0, 6, 1000, 994))
+        );
+
+        let labeled = (rect(0, 0, 1000, 24), rect(0, 24, 1000, 976));
+        config.settings.experimental.group_bars.show_titles = true;
+        assert_eq!(layout_with(&config), labeled);
+        config.settings.experimental.group_bars.show_titles = false;
+        config.settings.experimental.group_bars.show_icons = true;
+        assert_eq!(layout_with(&config), labeled);
+
+        config.settings.experimental.group_bars.labeled_min_thickness = 16.0;
+        assert_eq!(
+            layout_with(&config),
+            (rect(0, 0, 1000, 16), rect(0, 16, 1000, 984))
+        );
+
+        config.settings.group_bars.thickness = 30.0;
+        assert_eq!(
+            layout_with(&config),
+            (rect(0, 0, 1000, 30), rect(0, 30, 1000, 970))
         );
     }
 

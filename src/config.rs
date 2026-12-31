@@ -373,6 +373,7 @@ pub struct GroupBarsExperimental {
     pub mouse: bool,
     pub show_titles: bool,
     pub show_icons: bool,
+    pub labeled_min_thickness: f64,
     pub text_color: Color,
     pub inactive_text_color: Color,
     pub hover_color: Color,
@@ -450,10 +451,23 @@ pub enum VerticalPlacement {
     Right,
 }
 
-impl GroupBars {
-    /// Get the indicator thickness for layout space reservation
-    pub fn indicator_thickness(&self) -> f64 {
-        if self.enable { self.thickness } else { 0.0 }
+impl GroupBarsExperimental {
+    /// Whether tab titles or icons are enabled.
+    pub fn shows_labels(&self) -> bool {
+        self.show_titles || self.show_icons
+    }
+}
+
+impl Settings {
+    /// Effective group bar thickness, enforcing `labeled_min_thickness` when
+    /// tab labels are enabled.
+    pub fn group_bar_thickness(&self) -> f64 {
+        let thickness = self.group_bars.thickness;
+        if self.experimental.group_bars.shows_labels() {
+            thickness.max(self.experimental.group_bars.labeled_min_thickness)
+        } else {
+            thickness
+        }
     }
 }
 
