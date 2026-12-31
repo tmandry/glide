@@ -643,7 +643,7 @@ async fn run_app_actor(pid_or_bundle: String) -> anyhow::Result<()> {
         &*NSRunningApplication::with_process_id(pid).expect("Could not get running application"),
     );
     let (ws_tx, mut ws_rx) = actor::channel();
-    actor::app::spawn_app_thread(pid, info, ws_tx, None);
+    actor::app::spawn_app_thread(pid, info, ws_tx, None, None);
     while let Some((span, event)) = ws_rx.recv().await {
         let _sp = span.enter();
         info!("{event:?}");

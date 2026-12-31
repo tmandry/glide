@@ -4,7 +4,6 @@
 //! The WM Controller handles hotkey registration, app launching, and command
 //! dispatch. Space/screen enablement state lives in SpaceManager.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +24,7 @@ type StartupReceiver = mpsc::UnboundedReceiver<()>;
 
 use crate::actor::app::AppInfo;
 use crate::actor::{self, mouse, reactor, space_manager, status, window_server};
+use crate::collections::HashSet;
 use crate::sys;
 use crate::sys::app::NSRunningApplicationExt;
 use crate::sys::bundle::CommandOutput;
@@ -39,6 +39,7 @@ pub enum WmEvent {
     AppGloballyActivated(pid_t),
     AppGloballyDeactivated(pid_t),
     AppTerminated(pid_t),
+    AppInitFailed(pid_t),
     Command(WmCommand),
     ConfigUpdated(Arc<crate::config::Config>),
     /// Sent by SpaceManager to register or unregister hotkeys.
@@ -137,7 +138,7 @@ impl WmController {
             sender: sender.downgrade(),
             startup_channel_tx: None,
             login_window_pid: None,
-            known_apps: HashSet::new(),
+            known_apps: HashSet::default(),
             hotkeys: None,
             mtm: MainThreadMarker::new().unwrap(),
         };
@@ -212,6 +213,9 @@ impl WmController {
                 self.known_apps.remove(&pid);
                 self.send_reactor_event(reactor::Event::ApplicationTerminated(pid));
             }
+            AppInitFailed(pid) => {
+                self.known_apps.remove(&pid);
+            }
             Command(Wm(ToggleSpaceActivated)) => {
                 self.sm_tx.send(space_manager::Event::ToggleFocusedSpace);
             }
@@ -266,12 +270,14 @@ impl WmController {
             return;
         }
         if info.bundle_id.as_deref() == Some("com.apple.loginwindow") {
-            if let Some(prev) = self.login_window_pid {
+            if let Some(prev) = self.login_window_pid
+                && prev != pid
+            {
                 warn!("Multiple loginwindow instances found: {prev:?} and {pid:?}");
             }
             self.login_window_pid = Some(pid);
         }
-        actor::app::spawn_app_thread(pid, info, self.ws_tx.clone(), startup.clone());
+        actor::app::spawn_app_thread(pid, info, self.ws_tx.clone(), self.sender.upgrade(), startup);
     }
 
     /// Spawn app threads for running apps whose launch notification was never

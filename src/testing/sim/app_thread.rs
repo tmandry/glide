@@ -114,6 +114,7 @@ impl AppThread {
         pid: pid_t,
         info: AppInfo,
         ws_tx: window_server::Sender,
+        wm_tx: Option<wm_controller::Sender>,
         startup: Option<wm_controller::StartupToken>,
         raise_lock: RaiseLock,
         woken: Arc<Woken>,
@@ -128,7 +129,7 @@ impl AppThread {
                     from_sim: to_rx,
                 });
                 let run = AssertUnwindSafe(|| {
-                    actor_main(pid, info, ws_tx, startup, raise_lock, woken, link)
+                    actor_main(pid, info, ws_tx, wm_tx, startup, raise_lock, woken, link)
                 });
                 if let Err(panic) = catch_unwind(run)
                     && !panic.is::<Shutdown>()
@@ -187,6 +188,7 @@ fn actor_main(
     pid: pid_t,
     info: AppInfo,
     ws_tx: window_server::Sender,
+    wm_tx: Option<wm_controller::Sender>,
     startup: Option<wm_controller::StartupToken>,
     raise_lock: RaiseLock,
     woken: Arc<Woken>,
@@ -197,7 +199,7 @@ fn actor_main(
         panic!("an app actor's thread must be run first");
     };
     fake::set_clock(now);
-    let Some(task) = app::app_task(pid, info, ws_tx, startup, raise_lock) else {
+    let Some(task) = app::app_task(pid, info, ws_tx, wm_tx, startup, raise_lock) else {
         link.send(Event::Yielded { done: true });
         return;
     };
