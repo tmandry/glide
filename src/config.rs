@@ -729,9 +729,8 @@ mod tests {
             "Alt + B" = { toggle_window_floating = { position = "center" } }
             "Alt + C" = { toggle_window_floating = { position = "center", size = "50%" } }
             "Alt + D" = { toggle_window_floating = { size = { width = "80%", height = "50%" } } }
-            "Alt + E" = { toggle_window_floating = { size = "current" } }
-            "Alt + F" = { toggle_window_floating = { size = "100%" } }
-            "Alt + G" = { toggle_window_floating = { position = "last_floating", size = "last_floating" } }
+            "Alt + E" = { toggle_window_floating = { size = "100%" } }
+            "Alt + F" = { toggle_window_floating = { position = "last_floating", size = "last_floating" } }
             "#,
         )
         .unwrap();
@@ -770,17 +769,10 @@ mod tests {
             placement("Alt + KeyE"),
             FloatingPlacement {
                 position: FloatingPosition::LastFloating,
-                size: FloatingSize::Current,
-            }
-        );
-        assert_eq!(
-            placement("Alt + KeyF"),
-            FloatingPlacement {
-                position: FloatingPosition::LastFloating,
                 size: FloatingSize::Percent(1.0),
             }
         );
-        assert_eq!(placement("Alt + KeyG"), FloatingPlacement::default());
+        assert_eq!(placement("Alt + KeyF"), FloatingPlacement::default());
         for options in [
             r#"size = "150%""#,
             r#"size = "0%""#,

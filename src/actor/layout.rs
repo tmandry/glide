@@ -113,8 +113,6 @@ pub enum FloatingSize {
     /// The size the window last floated at.
     #[default]
     LastFloating,
-    /// The size of the window's tile.
-    Current,
     /// A percentage of the screen's width and height, e.g. `"50%"`.
     #[serde(untagged)]
     Percent(#[serde(with = "percent")] f64),
@@ -874,7 +872,6 @@ impl LayoutManager {
     fn floating_frame(
         &self,
         wid: WindowId,
-        space: Option<SpaceId>,
         screen: Option<CGRect>,
         placement: FloatingPlacement,
     ) -> Option<CGRect> {
@@ -889,14 +886,6 @@ impl LayoutManager {
             };
             let size = match placement.size {
                 FloatingSize::LastFloating => last?.size,
-                FloatingSize::Current => {
-                    let (_, tile) = self
-                        .tree
-                        .calculate_layout(self.try_layout(space?)?, screen, &self.config)
-                        .into_iter()
-                        .find(|(w, _)| *w == wid)?;
-                    tile.size
-                }
                 FloatingSize::Percent(percent) => scaled_screen_size(percent, percent),
                 FloatingSize::Percents { width, height } => scaled_screen_size(width, height),
             };
@@ -940,7 +929,7 @@ impl LayoutManager {
             self.last_floating_focus = None;
             return EventResponse::default();
         }
-        let frame = self.floating_frame(wid, space, screen, placement);
+        let frame = self.floating_frame(wid, screen, placement);
         if let Some(frame) = frame {
             self.floating_restore_frames.insert(wid, FloatingRestoreFrame { frame });
         }
@@ -2342,8 +2331,6 @@ mod tests {
         assert_eq!(float(half), vec![(wid, rect(250, 200, 500, 400))]);
         let wide = FloatingSize::Percents { width: 0.8, height: 0.5 };
         assert_eq!(float(wide), vec![(wid, rect(100, 200, 800, 400))]);
-        // The window's tile is the left half of the screen.
-        assert_eq!(float(FloatingSize::Current), vec![(wid, rect(250, 0, 500, 800))]);
     }
 
     #[test]
@@ -2399,7 +2386,6 @@ mod tests {
     fn layout_command_ron_round_trip() {
         let sizes = [
             FloatingSize::LastFloating,
-            FloatingSize::Current,
             FloatingSize::Percent(0.5),
             FloatingSize::Percents { width: 0.8, height: 0.25 },
         ];
