@@ -253,8 +253,6 @@ pub struct WindowRuleConditions {
 pub struct Experimental {
     #[derive_args(StatusIconExperimentalPartial)]
     pub status_icon: StatusIconExperimental,
-    #[derive_args(GroupBarsExperimentalPartial)]
-    pub group_bars: GroupBarsExperimental,
     #[derive_args(ScrollConfigPartial)]
     pub scroll: ScrollConfig,
 }
@@ -365,23 +363,6 @@ pub struct StatusIconExperimental {
 }
 
 #[derive(PartialConfig!)]
-#[derive_args(GroupBarsExperimentalPartial)]
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct GroupBarsExperimental {
-    pub style: GroupBarStyle,
-    pub mouse: bool,
-    pub show_titles: bool,
-    pub show_icons: bool,
-    pub labeled_min_thickness: f64,
-    pub text_color: Color,
-    pub inactive_text_color: Color,
-    pub hover_color: Color,
-    pub close_color: Color,
-    pub close_background_color: Color,
-}
-
-#[derive(PartialConfig!)]
 #[derive_args(GroupBarsPartial)]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -391,6 +372,11 @@ pub struct GroupBars {
     pub gap: f64,
     pub horizontal_placement: HorizontalPlacement,
     pub vertical_placement: VerticalPlacement,
+    pub style: GroupBarStyle,
+    pub mouse: bool,
+    pub show_titles: bool,
+    pub show_icons: bool,
+    pub labeled_min_thickness: f64,
     pub selected_color: Color,
     pub inactive_selected_color: Color,
     pub background_color: Color,
@@ -398,6 +384,7 @@ pub struct GroupBars {
     pub border_color: Color,
     pub border_width: f64,
     pub corner_radius: f64,
+    pub text_color: Color,
 }
 
 #[derive(
@@ -408,6 +395,16 @@ pub struct Color {
     pub g: u8,
     pub b: u8,
     pub a: u8,
+}
+
+impl Color {
+    /// Scale the alpha channel by `factor`, clamped to `0..=255`.
+    pub fn scale_alpha(self, factor: f64) -> Self {
+        Self {
+            a: (f64::from(self.a) * factor).round().clamp(0.0, 255.0) as u8,
+            ..self
+        }
+    }
 }
 
 impl FromStr for Color {
@@ -451,22 +448,19 @@ pub enum VerticalPlacement {
     Right,
 }
 
-impl GroupBarsExperimental {
+impl GroupBars {
     /// Whether tab titles or icons are enabled.
     pub fn shows_labels(&self) -> bool {
         self.show_titles || self.show_icons
     }
-}
 
-impl Settings {
     /// Effective group bar thickness, enforcing `labeled_min_thickness` when
     /// tab labels are enabled.
-    pub fn group_bar_thickness(&self) -> f64 {
-        let thickness = self.group_bars.thickness;
-        if self.experimental.group_bars.shows_labels() {
-            thickness.max(self.experimental.group_bars.labeled_min_thickness)
+    pub fn effective_thickness(&self) -> f64 {
+        if self.shows_labels() {
+            self.thickness.max(self.labeled_min_thickness)
         } else {
-            thickness
+            self.thickness
         }
     }
 }
@@ -615,6 +609,12 @@ mod tests {
         for bad in ["0080FF", "#0080F", "#0080FF1", "#GG80FF"] {
             assert!(bad.parse::<Color>().is_err(), "{bad}");
         }
+
+        let white: Color = "#FFFFFF".parse().unwrap();
+        assert_eq!(white.scale_alpha(0.7).to_string(), "#FFFFFFB3");
+        assert_eq!(white.scale_alpha(0.08).to_string(), "#FFFFFF14");
+        assert_eq!(white.scale_alpha(0.8).to_string(), "#FFFFFFCC");
+        assert_eq!(white.scale_alpha(0.15).to_string(), "#FFFFFF26");
     }
 
     #[test]

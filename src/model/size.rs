@@ -492,7 +492,7 @@ impl<'a, 'out> Visitor<'a, 'out> {
         match info.kind {
             Tabbed | Stacked => {
                 let (group_frame, indicator_frame) =
-                    size_with_group_indicator(rect, info.kind, &self.config.settings);
+                    size_with_group_indicator(rect, info.kind, &self.config.settings.group_bars);
 
                 let has_fullscreen_descendant = self
                     .fullscreen_nodes
@@ -654,16 +654,15 @@ impl<'a, 'out> Visitor<'a, 'out> {
 fn size_with_group_indicator(
     rect: CGRect,
     container_kind: ContainerKind,
-    settings: &crate::config::Settings,
+    config: &crate::config::GroupBars,
 ) -> (CGRect, Option<CGRect>) {
     use crate::config::{HorizontalPlacement, VerticalPlacement};
 
-    let config = &settings.group_bars;
     if !config.enable {
         return (rect, None);
     }
 
-    let thickness = settings.group_bar_thickness();
+    let thickness = config.effective_thickness();
     let CGRect { origin, size } = rect;
     // The bar and the gap between it and the group's windows, limited to the
     // space the group has along the bar's axis.
@@ -1076,13 +1075,13 @@ mod tests {
         );
 
         let labeled = (rect(0, 0, 1000, 24), rect(0, 24, 1000, 976));
-        config.settings.experimental.group_bars.show_titles = true;
+        config.settings.group_bars.show_titles = true;
         assert_eq!(layout_with(&config), labeled);
-        config.settings.experimental.group_bars.show_titles = false;
-        config.settings.experimental.group_bars.show_icons = true;
+        config.settings.group_bars.show_titles = false;
+        config.settings.group_bars.show_icons = true;
         assert_eq!(layout_with(&config), labeled);
 
-        config.settings.experimental.group_bars.labeled_min_thickness = 16.0;
+        config.settings.group_bars.labeled_min_thickness = 16.0;
         assert_eq!(
             layout_with(&config),
             (rect(0, 0, 1000, 16), rect(0, 16, 1000, 984))
