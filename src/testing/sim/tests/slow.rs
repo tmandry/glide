@@ -105,3 +105,52 @@ fn a_window_moved_while_its_app_hangs_moves_once_the_app_responds() {
         assert_eq!(a1_is_left, !a1_was_left, "{schedule:?}: {}", scene.draw());
     });
 }
+
+#[test]
+fn app_slow_to_respond_on_launch_is_tiled() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 1);
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+
+        // Registering the four app notifications at 1s per AX request takes 4s
+        // (past the 2s startup timeout, within the 10s post-startup timeout).
+        let b = sim.launch_app("B");
+        sim.set_app_delay(b, Duration::from_secs(1));
+        sim.open_window(b, "B1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "B1"], "{schedule:?}");
+        sim.scene().assert("A1").same_size_as("B1");
+    });
+}
+
+#[test]
+fn app_that_times_out_during_init_recovers_on_later_activation() {
+    Schedule::each(|schedule| {
+        let mut sim = Harness::new(schedule, screen(), 1);
+        let a = sim.launch_app("A");
+        sim.open_window(a, "A1");
+        sim.run();
+        sim.start_glide();
+        sim.run();
+
+        let b = sim.launch_app("B");
+        sim.set_app_hung(b, true);
+        sim.open_window(b, "B1");
+        // Let B's initial AX registration time out and exit while B is hung.
+        sim.sim.run();
+        assert_eq!(sim.tiled(1), ["A1"], "{schedule:?}");
+
+        // Once B responds and is activated again, Glide retries and tiles B1.
+        sim.set_app_hung(b, false);
+        sim.click_window("A1");
+        sim.sim.run();
+        sim.click_window("B1");
+        sim.run();
+        assert_eq!(sim.tiled(1), ["A1", "B1"], "{schedule:?}");
+        sim.scene().assert("A1").same_size_as("B1");
+    });
+}

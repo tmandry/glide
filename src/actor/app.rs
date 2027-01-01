@@ -163,11 +163,12 @@ pub fn spawn_app_thread(
     pid: pid_t,
     info: AppInfo,
     ws_tx: window_server::Sender,
+    wm_tx: Option<wm_controller::Sender>,
     startup: Option<wm_controller::StartupToken>,
 ) {
     thread::Builder::new()
         .name(format!("{}({pid})", info.bundle_id.as_deref().unwrap_or("")))
-        .spawn(move || app_thread_main(pid, info, ws_tx, startup))
+        .spawn(move || app_thread_main(pid, info, ws_tx, wm_tx, startup))
         .unwrap();
 }
 
@@ -235,6 +236,13 @@ const WINDOW_NOTIFICATIONS: &[&str] = &[
 const WINDOW_ANIMATION_NOTIFICATIONS: &[&str] =
     &[kAXWindowMovedNotification, kAXWindowResizedNotification];
 
+#[derive(PartialEq, Eq)]
+enum InitResult {
+    Initialized,
+    Ignored,
+    Failed,
+}
+
 impl State {
     async fn run(
         mut self,
@@ -243,11 +251,17 @@ impl State {
         requests_rx: Receiver<(Span, Request)>,
         notifications_rx: Receiver<(Element, String)>,
         raises_rx: Receiver<(Span, RaiseRequest)>,
+        wm_tx: Option<wm_controller::Sender>,
         startup: Option<wm_controller::StartupToken>,
     ) {
         let handle = AppThreadHandle { requests_tx };
-        if !self.init(handle, info, startup) {
-            return;
+        match self.init(handle, info, startup) {
+            InitResult::Initialized => {}
+            InitResult::Ignored => return,
+            InitResult::Failed => {
+                notify_init_failed(wm_tx.as_ref(), self.pid);
+                return;
+            }
         }
 
         let this = RefCell::new(self);
@@ -405,8 +419,8 @@ impl State {
         &mut self,
         handle: AppThreadHandle,
         info: AppInfo,
-        _startup: Option<wm_controller::StartupToken>,
-    ) -> bool {
+        startup: Option<wm_controller::StartupToken>,
+    ) -> InitResult {
         static IGNORE_APPS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
             const APPS: &[&str] = &[
                 "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
@@ -425,20 +439,29 @@ impl State {
             && IGNORE_APPS.contains(id)
         {
             debug!(?self.pid, ?info, "Ignoring known app");
-            return false;
+            return InitResult::Ignored;
         }
 
-        if !self.register_app_notifs(&info) {
-            info!(?self.pid, ?info,"Failed to register app notifications");
-            return false;
+        if !self.register_app_notifs(&info, startup.is_some()) {
+            info!(?self.pid, ?info, "Failed to register app notifications");
+            return InitResult::Failed;
         }
 
         let _span = info_span!("init", ?info).entered();
 
         // Now that we will observe new window events, read the list of windows.
-        let Ok(initial_window_elements) = self.app.windows() else {
-            // This is probably not a normal application, or it has exited.
-            return false;
+        let initial_window_elements = match self.app.windows() {
+            Ok(elems) => elems,
+            Err(err) => {
+                debug!(?self.pid, ?err, "Failed to read initial windows");
+                return if self.running_app.isTerminated()
+                    || matches!(err, accessibility::Error::Ax(AXError::CannotComplete))
+                {
+                    InitResult::Failed
+                } else {
+                    InitResult::Ignored
+                };
+            }
         };
 
         // Process the list and register notifications on all windows.
@@ -468,14 +491,14 @@ impl State {
             .is_err()
         {
             debug!(?pid, "Failed to send ApplicationLaunched event, exiting thread");
-            return false;
+            return InitResult::Failed;
         };
 
         debug!("Initialized");
-        true
+        InitResult::Initialized
     }
 
-    fn register_app_notifs(&mut self, info: &AppInfo) -> bool {
+    fn register_app_notifs(&mut self, info: &AppInfo, is_startup: bool) -> bool {
         // Some apps do not respond to AX requests on startup. For these we
         // implement exponential backoff with a timeout.
         const EXTENDED_TIMEOUT_PREFIXES: &[&str] = &[
@@ -492,8 +515,8 @@ impl State {
                 {
                     Duration::from_secs(60)
                 }
-
-                _ => Duration::from_secs(2),
+                _ if is_startup => Duration::from_secs(2),
+                _ => Duration::from_secs(10),
             };
         let mut sleep_dur = Duration::from_millis(20);
         let mut sleep = || {
@@ -518,6 +541,13 @@ impl State {
                         break;
                     }
                     Err(err) => {
+                        if self.running_app.isTerminated() {
+                            debug!(
+                                pid = ?self.pid,
+                                "App terminated while registering app notifications"
+                            );
+                            return false;
+                        }
                         debug!(pid = ?self.pid, ?err, "Watching app for {notif} failed");
                         if !sleep() {
                             return false;
@@ -1247,14 +1277,21 @@ impl State {
     }
 }
 
+fn notify_init_failed(wm_tx: Option<&wm_controller::Sender>, pid: pid_t) {
+    if let Some(wm_tx) = wm_tx {
+        _ = wm_tx.send((Span::current(), wm_controller::WmEvent::AppInitFailed(pid)));
+    }
+}
+
 fn app_thread_main(
     pid: pid_t,
     info: AppInfo,
     ws_tx: window_server::Sender,
+    wm_tx: Option<wm_controller::Sender>,
     startup: Option<wm_controller::StartupToken>,
 ) {
     static RAISE_LOCK: LazyLock<RaiseLock> = LazyLock::new(RaiseLock::default);
-    if let Some(task) = app_task(pid, info, ws_tx, startup, Arc::clone(&RAISE_LOCK)) {
+    if let Some(task) = app_task(pid, info, ws_tx, wm_tx, startup, Arc::clone(&RAISE_LOCK)) {
         Executor::run(task);
     }
 }
@@ -1267,18 +1304,21 @@ pub(crate) fn app_task(
     pid: pid_t,
     info: AppInfo,
     ws_tx: window_server::Sender,
+    wm_tx: Option<wm_controller::Sender>,
     startup: Option<wm_controller::StartupToken>,
     raise_lock: RaiseLock,
 ) -> Option<impl Future<Output = ()>> {
     let app = AXUIElement::application(pid);
     let Some(running_app) = ax::running_app(pid) else {
         info!(?pid, "Making NSRunningApplication failed; exiting app thread");
+        notify_init_failed(wm_tx.as_ref(), pid);
         return None;
     };
     let bundle_id = running_app.bundleIdentifier();
 
     let Ok(is_xpc) = ax::is_xpc(pid) else {
         info!(?pid, ?bundle_id, "Could not get ProcessInfo; exiting app thread");
+        notify_init_failed(wm_tx.as_ref(), pid);
         return None;
     };
     if is_xpc {
@@ -1293,6 +1333,7 @@ pub(crate) fn app_task(
     // Set up the observer callback.
     let Ok(observer) = Observer::new(pid) else {
         info!(?pid, ?bundle_id, "Making observer failed; exiting app thread");
+        notify_init_failed(wm_tx.as_ref(), pid);
         return None;
     };
     let (notifications_tx, notifications_rx) = channel();
@@ -1328,6 +1369,7 @@ pub(crate) fn app_task(
         requests_rx,
         notifications_rx,
         raises_rx,
+        wm_tx,
         startup,
     ))
 }

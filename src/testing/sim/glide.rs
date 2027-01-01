@@ -29,7 +29,7 @@ use crate::actor::layout::LayoutManager;
 use crate::actor::raise::{self, RaiseManager};
 use crate::actor::reactor::{self, Reactor};
 use crate::actor::space_manager::{self, SpaceManager};
-use crate::actor::wm_controller::{self, StartupToken};
+use crate::actor::wm_controller::{self, StartupToken, WmEvent};
 use crate::actor::{self, app, group_bars, mouse, status, window_server};
 use crate::config::Config;
 use crate::sys::app::{AppInfo, pid_t};
@@ -54,6 +54,7 @@ pub enum Message {
     Raise(raise::Event),
     SpaceManager(space_manager::Event),
     WindowServer(window_server::Event),
+    WmController(WmEvent),
     /// To the actor observing whatever sent the notification.
     Notification(Notification),
     /// To an app actor: start up. Apps that were running when Glide started
@@ -101,9 +102,10 @@ pub struct Glide {
     sm_rx: space_manager::Receiver,
     ws_tx: window_server::Sender,
     ws_rx: window_server::Receiver,
+    wm_tx: wm_controller::Sender,
+    wm_rx: UnboundedReceiver<(Span, WmEvent)>,
     /// Receivers nothing reads, kept so that sends to them succeed.
     _unread: (
-        UnboundedReceiver<(Span, wm_controller::WmEvent)>,
         status::Receiver,
         group_bars::Receiver,
         mouse::Receiver,
@@ -154,7 +156,7 @@ impl Glide {
             mouse_tx,
             None,
         );
-        let window_server = WsThread::spawn(sm_tx.clone(), wm_tx, skylight_tx);
+        let window_server = WsThread::spawn(sm_tx.clone(), wm_tx.clone(), skylight_tx);
 
         Glide {
             reactor,
@@ -172,7 +174,9 @@ impl Glide {
             reported_focus: Vec::new(),
             selection_history: Vec::new(),
             ws_rx,
-            _unread: (wm_rx, status_rx, group_bars_rx, mouse_rx, skylight_rx),
+            wm_tx,
+            wm_rx,
+            _unread: (status_rx, group_bars_rx, mouse_rx, skylight_rx),
             apps: BTreeMap::new(),
             known_apps: BTreeSet::new(),
             startup_rx: None,
@@ -218,6 +222,9 @@ impl Glide {
         }
         while let Ok((_, event)) = self.ws_rx.try_recv() {
             sent.push((Actor::WindowServer, Message::WindowServer(event)));
+        }
+        while let Ok((_, event)) = self.wm_rx.try_recv() {
+            sent.push((Actor::WmController, Message::WmController(event)));
         }
         if let Some(rx) = &mut self.startup_rx
             && rx.try_recv() == Err(TryRecvError::Disconnected)
@@ -296,6 +303,11 @@ impl Glide {
                     reactor::Event::StartupComplete,
                 ));
             }
+            (Actor::WmController, Message::WmController(event)) => {
+                if let WmEvent::AppInitFailed(pid) = event {
+                    self.known_apps.remove(&pid);
+                }
+            }
             (Actor::WmController, Message::Notification(Notification::Workspace(n))) => match n {
                 WorkspaceNotification::AppLaunched(pid) => {
                     if self.known_apps.insert(pid) {
@@ -303,6 +315,9 @@ impl Glide {
                     }
                 }
                 WorkspaceNotification::AppActivated(pid) => {
+                    if mac.borrow().app_name(pid).is_some() && self.known_apps.insert(pid) {
+                        self.sent.push((Actor::App(pid), Message::Start { startup: None }));
+                    }
                     self.reactor_event(reactor::Event::ApplicationGloballyActivated(pid))
                 }
                 WorkspaceNotification::AppDeactivated(pid) => {
@@ -343,6 +358,7 @@ impl Glide {
             pid,
             info,
             self.ws_tx.clone(),
+            Some(self.wm_tx.clone()),
             startup,
             Arc::clone(&self.raise_lock),
             Arc::clone(&woken),
