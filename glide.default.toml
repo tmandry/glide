@@ -51,10 +51,10 @@ group_bars.corner_radius = 4
 # Bar style: "solid" or "glass". Translucent colors work best with "glass".
 group_bars.style = "solid"
 # Enable clicking, dragging, and closing tabs with the mouse.
-group_bars.mouse = false
+group_bars.mouse = true
 # Show window titles and app icons in tabs.
-group_bars.show_titles = false
-group_bars.show_icons = false
+group_bars.show_titles = true
+group_bars.show_icons = true
 # Group bar colors, as "#RRGGBB" or "#RRGGBBAA" (the last byte is opacity).
 # The selected window's segment, in the focused group and in other groups.
 group_bars.selected_color = "#0080FF"

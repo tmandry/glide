@@ -967,6 +967,8 @@ mod tests {
         // Test with indicators enabled
         let mut config_enabled = Config::default();
         config_enabled.settings.group_bars.enable = true;
+        config_enabled.settings.group_bars.show_titles = false;
+        config_enabled.settings.group_bars.show_icons = false;
         config_enabled.settings.group_bars.thickness = 20.0;
         let (frames_enabled, groups_enabled) =
             tree.calculate_layout_and_groups(layout, screen, &config_enabled);
@@ -1006,6 +1008,8 @@ mod tests {
 
         let screen = rect(0, 0, 2000, 1000);
         let mut config = Config::default();
+        config.settings.group_bars.show_titles = false;
+        config.settings.group_bars.show_icons = false;
         config.settings.group_bars.thickness = 20.0;
         config.settings.group_bars.gap = 10.0;
         let frame_of =
@@ -1069,12 +1073,16 @@ mod tests {
             let (frames, groups) = tree.calculate_layout_and_groups(layout, screen, config);
             (groups[0].indicator_frame, frames[0].1)
         };
+        let labeled = (rect(0, 0, 1000, 24), rect(0, 24, 1000, 976));
+        assert_eq!(layout_with(&config), labeled);
+
+        config.settings.group_bars.show_titles = false;
+        config.settings.group_bars.show_icons = false;
         assert_eq!(
             layout_with(&config),
             (rect(0, 0, 1000, 6), rect(0, 6, 1000, 994))
         );
 
-        let labeled = (rect(0, 0, 1000, 24), rect(0, 24, 1000, 976));
         config.settings.group_bars.show_titles = true;
         assert_eq!(layout_with(&config), labeled);
         config.settings.group_bars.show_titles = false;
