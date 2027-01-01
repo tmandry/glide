@@ -175,6 +175,12 @@ pub enum LayoutEvent {
         frame: CGRect,
     },
     SpaceExposed(SpaceId, CGSize),
+    /// Select `wid` in the layout on any matching space in `spaces` and
+    /// request focus for it.
+    SelectWindow {
+        spaces: Vec<SpaceId>,
+        wid: WindowId,
+    },
     /// On the bar of a group on `space_id`, the tab showing `tab` was dragged to
     /// the position of the tab showing `onto`.
     GroupTabMoved {
@@ -833,6 +839,24 @@ impl LayoutManager {
                         );
                     }
                 }
+            }
+            LayoutEvent::SelectWindow { spaces, wid } => {
+                let mut raise_windows = Vec::new();
+                for space in spaces {
+                    let Some(mapping) = self.layout_mapping.get(&space) else {
+                        continue;
+                    };
+                    let layout = mapping.active_layout();
+                    if let Some(node) = self.tree.window_node(layout, wid) {
+                        self.clear_user_scrolling(space);
+                        raise_windows.extend(self.tree.select_returning_surfaced_windows(node));
+                    }
+                }
+                return EventResponse {
+                    frame_overrides: vec![],
+                    raise_windows,
+                    focus_window: Some(wid),
+                };
             }
             LayoutEvent::GroupTabMoved { space_id, tab, onto } => {
                 if let Some(mapping) = self.layout_mapping.get_mut(&space_id)
@@ -2181,6 +2205,45 @@ mod tests {
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
         assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);
+    }
+
+    #[test]
+    fn select_window_selects_and_surfaces_windows() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let wid = |idx| WindowId::new(pid, idx);
+        let screen = rect(0, 0, 120, 120);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], wid(1), false));
+        // Put wid(1) and wid(3) in a vertical split inside the first tab,
+        // with wid(2) as the second tab.
+        _ = mgr.handle_command(Some(space), None, &[space], Group(Orientation::Horizontal));
+        _ = mgr.handle_command(Some(space), None, &[space], Split(Orientation::Vertical));
+        let (_, wid3_info) = make_windows(pid, 3).pop().unwrap();
+        _ = mgr.handle_event(WindowAdded(space, wid(3), wid3_info));
+
+        // Switch to wid(2) (the second tab).
+        let response = mgr.handle_event(SelectWindow {
+            spaces: vec![space],
+            wid: wid(2),
+        });
+        assert_eq!(mgr.selected_window(space), Some(wid(2)));
+        assert_eq!(response.focus_window, Some(wid(2)));
+
+        // Selecting wid(1) selects it and surfaces both windows in its split.
+        let response = mgr.handle_event(SelectWindow {
+            spaces: vec![space],
+            wid: wid(1),
+        });
+        assert_eq!(mgr.selected_window(space), Some(wid(1)));
+        assert_eq!(response.focus_window, Some(wid(1)));
+        assert!(response.raise_windows.contains(&wid(1)));
+        assert!(response.raise_windows.contains(&wid(3)));
     }
 
     #[test]
