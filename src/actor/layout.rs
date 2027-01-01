@@ -181,11 +181,12 @@ pub enum LayoutEvent {
         spaces: Vec<SpaceId>,
         wid: WindowId,
     },
-    /// On the bar of a group on `space_id`, the tab showing `tab` was dragged to
-    /// the position of the tab showing `onto`.
-    GroupTabMoved {
+    /// In the innermost group on `space_id` containing `window` and `onto` in
+    /// different children, move the child containing `window` to the position
+    /// of the child containing `onto`.
+    MoveGroupChild {
         space_id: SpaceId,
-        tab: WindowId,
+        window: WindowId,
         onto: WindowId,
     },
     MouseMovedOverWindow {
@@ -858,12 +859,12 @@ impl LayoutManager {
                     focus_window: Some(wid),
                 };
             }
-            LayoutEvent::GroupTabMoved { space_id, tab, onto } => {
+            LayoutEvent::MoveGroupChild { space_id, window, onto } => {
                 if let Some(mapping) = self.layout_mapping.get_mut(&space_id)
-                    && self.tree.can_move_tab(mapping.active_layout(), tab, onto)
+                    && self.tree.can_move_group_child(mapping.active_layout(), window, onto)
                 {
                     let layout = mapping.prepare_modify(&mut self.tree);
-                    self.tree.move_tab(layout, tab, onto);
+                    self.tree.move_group_child(layout, window, onto);
                 }
             }
             LayoutEvent::MouseMovedOverWindow {
@@ -2191,9 +2192,9 @@ mod tests {
         let screen2 = rect(0, 0, 1200, 1200);
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        _ = mgr.handle_event(GroupTabMoved {
+        _ = mgr.handle_event(MoveGroupChild {
             space_id: space,
-            tab: wid(1),
+            window: wid(1),
             onto: wid(3),
         });
         assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);

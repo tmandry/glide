@@ -1009,7 +1009,7 @@ impl Reactor {
                 );
             }
             Event::GroupBarTabMoved { space_id, tab, onto } => {
-                self.send_layout_event(LayoutEvent::GroupTabMoved { space_id, tab, onto });
+                self.send_layout_event(LayoutEvent::MoveGroupChild { space_id, window: tab, onto });
             }
             Event::GroupBarTabCloseClicked(wid) => {
                 if self.windows.contains_key(&wid)
