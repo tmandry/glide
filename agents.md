@@ -61,4 +61,4 @@ Keep the body short: what was wrong and what the change does. Wrap at 72 charact
 
 ### Pull requests
 
-Call out non-obvious decisions and design implications in the PR description. For interactive or OS behavior changes, say what you verified in daily use. For user-facing changes, include the [release blurb](CONTRIBUTING.md#release-notes), and follow the [release-note guidelines](docs/release-notes.md) when writing or reviewing release notes.
+Call out non-obvious decisions and design implications in the PR description. For interactive or OS behavior changes, say what you verified in daily use. For user-facing changes that belong in the next release, include the [release blurb](CONTRIBUTING.md#release-notes) (skip it for fixes to unreleased features and minor polish on experimental features), and follow the [release-note guidelines](docs/release-notes.md) when writing or reviewing release notes.
