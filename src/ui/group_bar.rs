@@ -45,14 +45,16 @@ impl ColorExt for Color {
     }
 }
 
-/// Group orientation for determining bar placement
+/// Group orientation for bar placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GroupKind {
-    Horizontal, // Tabbed groups - bar at top
-    Vertical,   // Stacked groups - bar on right
+    /// Tabbed group – bar at top.
+    Horizontal,
+    /// Stacked group – bar on the side.
+    Vertical,
 }
 
-/// High-level data about a group for display
+/// High-level data about a group for display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupDisplayData {
     pub group_kind: GroupKind,
@@ -171,19 +173,21 @@ impl LabelMetrics {
     }
 }
 
-/// Where the parts of a tab's label go within its segment.
+/// Placement of a tab's icon, title, and close button within its segment.
+///
+/// The icon leads the title and the close button follows it, running left to
+/// right on a horizontal bar and top to bottom on a vertical one.
 struct LabelLayout {
-    /// `None` if the tab is too short to fit the icon.
+    /// Icon frame, or `None` if the segment is too short to fit it.
     icon: Option<CGRect>,
-    /// `None` if the tab is too short to fit the button after the icon.
+    /// Close button frame, or `None` if the segment cannot fit both the icon
+    /// and the close button.
     close_button: Option<CGRect>,
-    /// Room for the title along the bar.
+    /// Available length for the title along the bar axis.
     title_length: f64,
 }
 
 impl LabelLayout {
-    /// The icon leads the title and the close button follows it, running left
-    /// to right on a horizontal bar and top to bottom on a vertical one.
     fn new(group_kind: GroupKind, segment: CGRect, side: f64) -> Self {
         let square = |x, y| CGRect::new(CGPoint::new(x, y), CGSize::new(side, side));
         // Reserving the same room at both ends keeps the title centered in the
@@ -219,7 +223,7 @@ impl LabelLayout {
     }
 }
 
-/// Moves a segment's frame by `offset` along its bar.
+/// Translate `frame` by `offset` along the bar axis.
 fn offset_along(mut frame: CGRect, group_kind: GroupKind, offset: f64) -> CGRect {
     match group_kind {
         GroupKind::Horizontal => frame.origin.x += offset,
@@ -228,14 +232,13 @@ fn offset_along(mut frame: CGRect, group_kind: GroupKind, offset: f64) -> CGRect
     frame
 }
 
-/// Sets the font of a text layer.
 fn set_font(layer: &CATextLayer, font: &NSFont) {
     // SAFETY: NSFont is toll-free bridged with CTFont, which this property
     // accepts.
     unsafe { layer.setFont(Some(&*(font as *const NSFont as *const CFType))) };
 }
 
-/// Inner state for the indicator view
+/// Inner state for `ClickableIndicatorView`.
 pub struct IndicatorState {
     config: GroupBars,
     experimental: GroupBarsExperimental,
@@ -285,7 +288,7 @@ impl IndicatorState {
 
     /// Replace `group_data`, cancelling any drag when the tab list changes.
     ///
-    /// Returns `UpdateKind::Snap` when a pending drop's reorder arrives so the
+    /// Return `UpdateKind::Snap` when a pending drop's reorder arrives so the
     /// bar transitions in place without animating back first.
     fn set_group_data(&mut self, group_data: GroupDisplayData) -> UpdateKind {
         let tabs_changed = self.group_data.as_ref().is_some_and(|old| {
@@ -552,9 +555,9 @@ objc2::define_class!(
     }
 );
 
-/// NSView wrapper for displaying group indicators using CALayer
+/// `NSView` wrapper for displaying a group bar with `CALayer`.
 pub struct GroupIndicatorNSView {
-    /// Holds the backdrop (if any) and the indicator view on top of it.
+    /// Container holding the optional `GlassBackdrop` and `view` above it.
     root: Retained<NSView>,
     view: Retained<ClickableIndicatorView>,
 }
@@ -591,8 +594,10 @@ impl GlassBackdrop {
         }
     }
 
-    /// Glass takes the tint directly. The blur has no tint, so the background
-    /// layer paints over it instead; returns whether that is needed.
+    /// Apply `corner_radius` and `tint` to the backdrop.
+    ///
+    /// Return whether `background_layer` must paint `tint` itself (`true` for
+    /// `Blur`, which has no tint property; `false` for `Glass`).
     #[must_use]
     fn set_appearance(&self, corner_radius: f64, tint: &Color) -> bool {
         match self {
@@ -618,7 +623,7 @@ fn fill_superview(view: &NSView) {
     );
 }
 
-/// The configured radius, limited to what the bar's shape allows.
+/// Configured corner radius, clamped to half the bar's shorter side.
 fn corner_radius(config: &GroupBars, bounds: CGRect) -> f64 {
     config
         .corner_radius
@@ -659,7 +664,7 @@ impl ClickableIndicatorView {
         }
     }
 
-    /// Finds the hovered tab again from where the mouse is now, if a tab was
+    /// Recompute `hovered_index` from the current mouse position if a tab is
     /// hovered.
     fn refresh_hover(&self) {
         let hovered_index = {
@@ -685,7 +690,7 @@ impl ClickableIndicatorView {
         }
     }
 
-    /// The close button of a tab, if the tab has room for one.
+    /// Frame of the close button for tab `index`, if it fits.
     fn close_button_frame(
         group_data: &GroupDisplayData,
         bounds: CGRect,
@@ -696,7 +701,7 @@ impl ClickableIndicatorView {
         LabelLayout::new(group_data.group_kind, segment, side).close_button
     }
 
-    /// Highlights the hovered tab of a labeled bar and shows its close button.
+    /// Highlight the hovered tab of a labeled bar and show its close button.
     fn update_hover_layers(&self) {
         let Some(parent_layer) = self.layer() else { return };
         self.ivars().borrow_mut().update_hover_layers(&parent_layer, self.bounds());
@@ -718,12 +723,12 @@ impl ClickableIndicatorView {
         Some(Self::segment_along(point, group_data, bounds))
     }
 
-    /// The segment at the point's position along the bar. Points beyond the
-    /// ends of the bar map to the first and last segments.
+    /// Segment index at `point` along the bar, clamping points past either end
+    /// to the first or last segment.
     fn segment_along(point: CGPoint, group_data: &GroupDisplayData, bounds: &CGRect) -> usize {
         let pct = match group_data.group_kind {
             GroupKind::Horizontal => (point.x - bounds.min().x) / bounds.size.width,
-            // The first segment is at the top, and y increases upward.
+            // Tab 0 is at the top; AppKit y increases upward.
             GroupKind::Vertical => (bounds.max().y - point.y) / bounds.size.height,
         };
         let count = group_data.tabs.len();
@@ -815,7 +820,6 @@ impl GroupIndicatorNSView {
         self.view.clear_layers();
     }
 
-    /// Forgets the hovered tab.
     pub fn clear_hover(&mut self) {
         self.view.set_hovered_index(None);
     }
@@ -824,12 +828,10 @@ impl GroupIndicatorNSView {
         self.view.ivars().borrow_mut().click_callback = Some(callback);
     }
 
-    /// Called when the close button of a tab is clicked.
     pub fn set_close_callback(&mut self, callback: SegmentClickCallback) {
         self.view.ivars().borrow_mut().close_callback = Some(callback);
     }
 
-    /// Called when a tab is dragged to a new position.
     pub fn set_move_callback(&mut self, callback: TabMoveCallback) {
         self.view.ivars().borrow_mut().move_callback = Some(callback);
     }
@@ -845,7 +847,7 @@ impl GroupIndicatorNSView {
         self.view.ivars().borrow().group_data.clone()
     }
 
-    /// Handle a click at the given segment index (for demo purposes)
+    /// Handle a click at the given segment index (for demo purposes).
     pub fn click_segment(&mut self, segment_index: usize) {
         if let Some(group_data) = self.group_data() {
             if segment_index < group_data.tabs.len() {
@@ -858,7 +860,7 @@ impl GroupIndicatorNSView {
 }
 
 impl ClickableIndicatorView {
-    /// Adds or removes the backdrop to match the configured style.
+    /// Add or remove `GlassBackdrop` on `root` to match `experimental.style`.
     fn update_backdrop(&self) {
         // SAFETY: The view's superview is the root view, an ordinary NSView.
         let Some(root) = (unsafe { self.superview() }) else {
@@ -884,12 +886,10 @@ impl ClickableIndicatorView {
         }
     }
 
-    /// Clear all layers
     fn clear_layers(&self) {
         self.ivars().borrow_mut().clear_layers(self.layer().as_deref());
     }
 
-    /// Update the layer structure to match current group data
     fn update_layers(&self) {
         let Some(parent_layer) = self.layer() else {
             return;
