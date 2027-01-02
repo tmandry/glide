@@ -65,6 +65,7 @@ pub struct RaiseManager {
     active_sequence: Option<ActiveSequence>,
     /// Queued sequences waiting to be processed
     queued_sequences: VecDeque<RaiseRequest>,
+    events_tx: Option<reactor::Sender>,
     mouse_tx: Option<mouse::Sender>,
 }
 
@@ -92,7 +93,7 @@ impl RaiseManager {
         events_tx: reactor::Sender,
         mouse_tx: Option<mouse::Sender>,
     ) {
-        let mut raise_manager = RaiseManager::new();
+        let mut raise_manager = RaiseManager::new().with_events_tx(events_tx.clone());
         raise_manager.mouse_tx = mouse_tx;
         let mut timeout_timer = Timer::manual();
 
@@ -123,8 +124,14 @@ impl RaiseManager {
         Self {
             active_sequence: None,
             queued_sequences: VecDeque::new(),
+            events_tx: None,
             mouse_tx: None,
         }
+    }
+
+    pub(crate) fn with_events_tx(mut self, events_tx: reactor::Sender) -> Self {
+        self.events_tx = Some(events_tx);
+        self
     }
 
     /// How long until the active sequence times out, or `Duration::MAX` if
@@ -318,8 +325,7 @@ impl RaiseManager {
         {
             changed = true;
             debug!(focus_window = ?wids);
-            let app_handle = sequence.app_handles.get(&pid);
-            if let Some(handle) = app_handle {
+            let sent = if let Some(handle) = sequence.app_handles.get(&pid) {
                 if handle
                     .send(Request::Raise(
                         wids.clone(),
@@ -330,12 +336,19 @@ impl RaiseManager {
                     .is_ok()
                 {
                     // Add focus window to pending raises so we wait for completion.
-                    sequence.pending_raises.extend(wids);
+                    sequence.pending_raises.extend(wids.iter().copied());
                     trace!("Focus window request sent and added to pending raises");
+                    true
                 } else {
                     warn!("Failed to send focus window request");
+                    false
                 }
+            } else {
+                warn!("App not found for focus window pid {:?}", pid);
+                false
+            };
 
+            if sent {
                 if let Some(warp) = warp
                     && let Some(mouse_tx) = &self.mouse_tx
                 {
@@ -343,6 +356,12 @@ impl RaiseManager {
                     // send the warp as soon as we send the raise request.
                     mouse_tx.send(mouse::Request::Warp(warp));
                 }
+            } else if let Some(events_tx) = &self.events_tx {
+                events_tx.send(reactor::Event::RaiseRequestFailed {
+                    windows: wids,
+                    sequence_id: sequence.sequence_id,
+                    quiet: Quiet::No,
+                });
             }
         }
 
@@ -1045,6 +1064,48 @@ mod tests {
                 assert_eq!(*quiet, Quiet::No);
             } else {
                 panic!("Expected Raise request for first batch");
+            }
+        });
+    }
+
+    #[test]
+    fn test_missing_focus_app_handle_reports_raise_request_failed() {
+        Executor::run(async {
+            let (events_tx, mut events_rx) = crate::actor::channel();
+            let (mouse_tx, mut mouse_rx) = crate::actor::channel();
+            let mut raise_manager = RaiseManager::new().with_events_tx(events_tx);
+            raise_manager.mouse_tx = Some(mouse_tx);
+
+            let (app_handles, mut app_rx) = create_test_app_handles();
+            let dead_focus = WindowId::new(2, 1);
+            let request = Event::RaiseRequest(RaiseRequest {
+                raise_windows: vec![vec![WindowId::new(1, 1)]],
+                focus_window: Some((dead_focus, Some(CGPoint::new(10.0, 20.0)))),
+                app_handles,
+                sequence_id: 7,
+            });
+            raise_manager.handle_message(request);
+
+            let requests = collect_requests(&mut app_rx);
+            assert_eq!(requests.len(), 1);
+            assert!(events_rx.try_recv().is_err());
+
+            // Completing the quiet raise advances to the focus batch, whose app
+            // handle is missing. RaiseManager should report RaiseRequestFailed
+            // and skip warping the mouse.
+            raise_manager.handle_message(Event::RaiseCompleted {
+                window_id: WindowId::new(1, 1),
+                sequence_id: 7,
+            });
+            assert!(mouse_rx.try_recv().is_err());
+            let (_, event) = events_rx.try_recv().expect("expected RaiseRequestFailed");
+            match event {
+                reactor::Event::RaiseRequestFailed { windows, sequence_id, quiet } => {
+                    assert_eq!(windows, vec![dead_focus]);
+                    assert_eq!(sequence_id, 7);
+                    assert_eq!(quiet, Quiet::No);
+                }
+                other => panic!("unexpected event: {other:?}"),
             }
         });
     }

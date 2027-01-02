@@ -160,7 +160,7 @@ impl Glide {
 
         Glide {
             reactor,
-            raise_manager: RaiseManager::new(),
+            raise_manager: RaiseManager::new().with_events_tx(reactor_tx.clone()),
             space_manager,
             window_server,
             ws_call: None,

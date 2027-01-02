@@ -1434,6 +1434,19 @@ impl Reactor {
             focus_window,
         } = response;
         self.pending_frame_overrides.extend(frame_overrides);
+        let raise_windows: Vec<_> = raise_windows
+            .into_iter()
+            .filter(|wid| self.windows.contains_key(wid) && self.apps.contains_key(&wid.pid))
+            .collect();
+        let had_focus_window = focus_window.is_some();
+        let mut focus_window = focus_window
+            .filter(|wid| self.windows.contains_key(wid) && self.apps.contains_key(&wid.pid));
+        if had_focus_window && focus_window.is_none() {
+            // Promote a live window to `focus_window` so `RaiseManager` ends
+            // the sequence with a `Quiet::No` raise and keeps `LayoutManager`
+            // in sync with the active window.
+            focus_window = raise_windows.last().copied();
+        }
         if raise_windows.is_empty() && focus_window.is_none() {
             return;
         }
@@ -3371,6 +3384,51 @@ pub mod tests {
             raise::Event::RaiseRequest(RaiseRequest { app_handles, .. }) => {
                 assert!(app_handles.contains_key(&1));
                 assert!(app_handles.contains_key(&2));
+            }
+            _ => panic!("Unexpected event: {msg:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_layout_response_drops_unknown_focus_window() {
+        let mut apps = Apps::new();
+        let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
+        let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
+        reactor.raise_manager_tx = raise_manager_tx;
+
+        reactor.handle_events(apps.make_app(1, make_windows(1)));
+        let _events = apps.simulate_events();
+        while raise_manager_rx.try_recv().is_ok() {}
+
+        let dead = WindowId::new(99, 1);
+
+        // An unknown focus window with no live raise windows is ignored.
+        reactor.handle_layout_response(layout::EventResponse {
+            frame_overrides: vec![],
+            raise_windows: vec![],
+            focus_window: Some(dead),
+        });
+        assert!(raise_manager_rx.try_recv().is_err());
+
+        // When a live raise window is present alongside an unknown focus window,
+        // the live window is promoted to focus_window rather than raised quietly.
+        reactor.handle_layout_response(layout::EventResponse {
+            frame_overrides: vec![],
+            raise_windows: vec![WindowId::new(1, 1)],
+            focus_window: Some(dead),
+        });
+        let msg = raise_manager_rx.try_recv().expect("Should have sent an event").1;
+        match msg {
+            raise::Event::RaiseRequest(RaiseRequest {
+                raise_windows,
+                focus_window,
+                app_handles,
+                ..
+            }) => {
+                assert_eq!(raise_windows, vec![vec![WindowId::new(1, 1)]]);
+                assert_eq!(focus_window.map(|(wid, _)| wid), Some(WindowId::new(1, 1)));
+                assert!(app_handles.contains_key(&1));
+                assert!(!app_handles.contains_key(&99));
             }
             _ => panic!("Unexpected event: {msg:?}"),
         }
