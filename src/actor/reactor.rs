@@ -1033,28 +1033,26 @@ impl Reactor {
                 let msg = raise::Event::RaiseCompleted { window_id, sequence_id };
                 _ = self.raise_manager_tx.send((Span::current(), msg));
             }
-            Event::RaiseRequestFailed { windows, sequence_id, quiet } => {
+            Event::RaiseRequestFailed { windows, sequence_id, quiet: _ } => {
                 let msg = raise::Event::RaiseRequestFailed {
                     windows: windows.clone(),
                     sequence_id,
                 };
                 _ = self.raise_manager_tx.send((Span::current(), msg));
-                if quiet == Quiet::No
-                    && self.latest_focus_raise.is_some_and(|(_, latest)| latest == sequence_id)
+                let failed_target = windows.last().copied();
+                if failed_target
+                    .is_some_and(|wid| self.latest_focus_raise == Some((wid, sequence_id)))
                 {
                     self.latest_focus_raise = None;
                 }
                 let spaces: Vec<_> = self.screens.iter().flat_map(|screen| screen.space).collect();
                 // Ignore stale failures after another focus change on the space.
-                let still_focused = windows.last().copied().is_some_and(|wid| {
+                let still_focused = failed_target.is_some_and(|wid| {
                     spaces.iter().any(|space| {
                         self.last_focused_per_space.get(space) == Some(&(wid, Some(sequence_id)))
                     })
                 });
-                if quiet == Quiet::No
-                    && still_focused
-                    && let Some(main_window) = self.main_window()
-                {
+                if still_focused && let Some(main_window) = self.main_window() {
                     // The raise didn't move the focus, so bring the layout
                     // selection back to the window that has it.
                     self.requested_focus = None;
@@ -1129,12 +1127,16 @@ impl Reactor {
                 self.config = config;
             }
         }
-        // Ignore focus reports from raises superseded by a newer focus raise.
-        let superseded = |cause| match (cause, self.latest_focus_raise) {
-            (Cause::Raise(sequence_id), Some((_, latest))) => sequence_id < latest,
-            _ => false,
+        // Ignore raise-attributed focus reports unless they match the latest
+        // focus raise target and sequence.
+        let should_focus = |wid, cause| match (cause, self.latest_focus_raise) {
+            (Cause::Other, _) => true,
+            (Cause::Raise(seq), Some((target, latest))) => wid == target && seq == latest,
+            (Cause::Raise(_), None) => false,
         };
-        if let Some((raised_window, _)) = raised_window.filter(|&(_, cause)| !superseded(cause)) {
+        if let Some((raised_window, _)) =
+            raised_window.filter(|&(wid, cause)| should_focus(wid, cause))
+        {
             if !self.expose_active {
                 self.add_window_if_untracked(raised_window, &mut animation_focus_wids);
             }
@@ -1464,8 +1466,8 @@ impl Reactor {
             .filter(|wid| self.windows.contains_key(wid) && self.apps.contains_key(&wid.pid));
         if had_focus_window && focus_window.is_none() {
             // Promote a live window to `focus_window` so `RaiseManager` ends
-            // the sequence with a `Quiet::No` raise and keeps `LayoutManager`
-            // in sync with the active window.
+            // the sequence with a focus raise and keeps `LayoutManager` in sync
+            // with the active window.
             focus_window = raise_windows.last().copied();
         }
         if raise_windows.is_empty() && focus_window.is_none() {

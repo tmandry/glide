@@ -296,14 +296,16 @@ impl RaiseManager {
             let Some(&WindowId { pid, .. }) = wids.first() else {
                 continue;
             };
-            if let Some(focus_idx) =
-                wids.iter().position(|wid| matches!(focus_window, Some((w, _)) if w == *wid))
+            if let Some((focus_wid, warp)) = focus_window
+                && wids.contains(&focus_wid)
             {
-                // Make sure focus window is always last.
-                let last = wids.len() - 1;
-                wids.swap(focus_idx, last);
+                wids.retain(|&wid| wid != focus_wid);
                 if focus_batch.is_none() {
-                    focus_batch = Some((pid, wids, focus_window.unwrap().1));
+                    wids.push(focus_wid);
+                    focus_batch = Some((pid, wids, warp));
+                    continue;
+                }
+                if wids.is_empty() {
                     continue;
                 }
             }
@@ -1159,6 +1161,48 @@ mod tests {
                     assert_eq!(quiet, Quiet::No);
                 }
                 other => panic!("unexpected event: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn test_duplicate_focus_window_is_skipped_from_non_focus_batches() {
+        Executor::run(async {
+            let mut raise_manager = RaiseManager::new();
+            let (app_handles, mut app_rx) = create_test_app_handles();
+            let focus = WindowId::new(1, 2);
+            let request = Event::RaiseRequest(RaiseRequest {
+                raise_windows: vec![
+                    vec![focus, WindowId::new(1, 1), focus],
+                    vec![WindowId::new(1, 3), focus],
+                    vec![focus],
+                ],
+                focus_window: Some((focus, None)),
+                app_handles,
+                sequence_id: seq(1),
+            });
+            raise_manager.handle_message(request);
+
+            // Only the non-focus window from the second batch is sent first;
+            // duplicate occurrences of the focus window are skipped.
+            let requests = collect_requests(&mut app_rx);
+            assert_eq!(requests.len(), 1);
+            assert_raise_request(&requests[0], WindowId::new(1, 3), 1, Quiet::Yes);
+
+            raise_manager.handle_message(Event::RaiseCompleted {
+                window_id: WindowId::new(1, 3),
+                sequence_id: seq(1),
+            });
+
+            // The focus batch contains the focus window once, at the end.
+            let requests = collect_requests(&mut app_rx);
+            assert_eq!(requests.len(), 1);
+            if let Request::Raise(wids, _, seq_id, quiet) = &requests[0] {
+                assert_eq!(*wids, vec![WindowId::new(1, 1), focus]);
+                assert_eq!(*seq_id, seq(1));
+                assert_eq!(*quiet, Quiet::No);
+            } else {
+                panic!("Expected focus batch raise request, got {:?}", requests[0]);
             }
         });
     }
