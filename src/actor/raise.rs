@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, debug, trace, warn};
 
-use crate::actor::app::{AppThreadHandle, Quiet, Request};
+use crate::actor::app::{AppThreadHandle, Request};
 use crate::actor::{mouse, reactor};
 use crate::sys::ax;
 use crate::sys::timer::Timer;
@@ -314,12 +314,7 @@ impl RaiseManager {
                 continue;
             };
             if app_handle
-                .send(Request::Raise(
-                    wids.clone(),
-                    raise_token.clone(),
-                    sequence_id,
-                    Quiet::Yes,
-                ))
+                .send(Request::Raise(wids.clone(), raise_token.clone(), sequence_id))
                 .is_ok()
             {
                 pending_raises.extend(wids);
@@ -364,7 +359,6 @@ impl RaiseManager {
                         wids.clone(),
                         sequence.raise_token.clone(),
                         sequence.sequence_id, // Use proper sequence ID for tracking
-                        Quiet::No,
                     ))
                     .is_ok()
                 {
@@ -393,7 +387,6 @@ impl RaiseManager {
                 events_tx.send(reactor::Event::RaiseRequestFailed {
                     windows: wids,
                     sequence_id: sequence.sequence_id,
-                    quiet: Quiet::No,
                 });
             }
         }
@@ -474,16 +467,10 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_raise_request(
-        request: &Request,
-        expected_wid: WindowId,
-        expected_seq_id: u64,
-        expected_quiet: Quiet,
-    ) {
-        if let Request::Raise(wid, _, seq_id, quiet) = request {
+    fn assert_raise_request(request: &Request, expected_wid: WindowId, expected_seq_id: u64) {
+        if let Request::Raise(wid, _, seq_id) = request {
             assert_eq!(*wid, vec![expected_wid]);
             assert_eq!(*seq_id, seq(expected_seq_id));
-            assert_eq!(*quiet, expected_quiet);
         } else {
             panic!("Expected raise request, got: {:?}", request);
         }
@@ -491,8 +478,8 @@ mod tests {
 
     fn find_raise_request(requests: &[Request], expected_wid: WindowId) -> bool {
         requests.iter().any(|r| {
-            if let Request::Raise(wid, _, _, quiet) = r {
-                *wid == vec![expected_wid] && *quiet == Quiet::No
+            if let Request::Raise(wid, _, _) = r {
+                *wid == vec![expected_wid]
             } else {
                 false
             }
@@ -715,9 +702,7 @@ mod tests {
             let focus_token = requests
                 .iter()
                 .find_map(|r| match r {
-                    Request::Raise(wids, token, _, Quiet::No)
-                        if *wids == vec![WindowId::new(1, 2)] =>
-                    {
+                    Request::Raise(wids, token, _) if *wids == vec![WindowId::new(1, 2)] => {
                         Some(token.clone())
                     }
                     _ => None,
@@ -818,8 +803,8 @@ mod tests {
             // Verify only first sequence requests sent (regular + focus)
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 2);
-            assert_raise_request(&requests[0], WindowId::new(1, 1), 1, Quiet::Yes);
-            assert_raise_request(&requests[1], WindowId::new(1, 2), 1, Quiet::No);
+            assert_raise_request(&requests[0], WindowId::new(1, 1), 1);
+            assert_raise_request(&requests[1], WindowId::new(1, 2), 1);
 
             // Complete first sequence's focus window
             raise_manager.handle_message(Event::RaiseCompleted {
@@ -837,7 +822,7 @@ mod tests {
             // Verify second sequence's regular raise sent
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            assert_raise_request(&requests[0], WindowId::new(1, 3), 2, Quiet::Yes);
+            assert_raise_request(&requests[0], WindowId::new(1, 3), 2);
 
             // Complete second sequence's regular raise
             raise_manager.handle_message(Event::RaiseCompleted {
@@ -848,7 +833,7 @@ mod tests {
             // Verify second sequence's focus window sent
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            assert_raise_request(&requests[0], WindowId::new(1, 4), 2, Quiet::No);
+            assert_raise_request(&requests[0], WindowId::new(1, 4), 2);
 
             // Complete second sequence's focus window
             raise_manager.handle_message(Event::RaiseCompleted {
@@ -878,7 +863,7 @@ mod tests {
 
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            assert_raise_request(&requests[0], WindowId::new(1, 1), 1, Quiet::Yes);
+            assert_raise_request(&requests[0], WindowId::new(1, 1), 1);
 
             // The regular raise fails, so the focus raise goes out anyway.
             raise_manager.handle_message(Event::RaiseRequestFailed {
@@ -887,7 +872,7 @@ mod tests {
             });
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            assert_raise_request(&requests[0], WindowId::new(1, 2), 1, Quiet::No);
+            assert_raise_request(&requests[0], WindowId::new(1, 2), 1);
 
             // The focus raise fails too, ending the sequence.
             raise_manager.handle_message(Event::RaiseRequestFailed {
@@ -1021,8 +1006,8 @@ mod tests {
             // wouldn't have a chance to send its focus request
             let requests = collect_requests(&mut app_rx);
             let second_focus_sent = requests.iter().any(|r| {
-                if let Request::Raise(wid, _, seq_id, quiet) = r {
-                    *wid == vec![WindowId::new(1, 3)] && *seq_id == seq(2) && *quiet == Quiet::No
+                if let Request::Raise(wid, _, seq_id) = r {
+                    *wid == vec![WindowId::new(1, 3)] && *seq_id == seq(2)
                 } else {
                     false
                 }
@@ -1070,17 +1055,15 @@ mod tests {
             let requests = collect_requests(&mut app_rx);
 
             // Verify second and third batches are processed first.
-            if let Request::Raise(wids, _, seq_id, quiet) = &requests[0] {
+            if let Request::Raise(wids, _, seq_id) = &requests[0] {
                 assert_eq!(*wids, vec![WindowId::new(1, 3), WindowId::new(1, 4)]);
                 assert_eq!(*seq_id, seq(1));
-                assert_eq!(*quiet, Quiet::Yes);
             } else {
                 panic!("Expected Raise request for second batch");
             }
-            if let Request::Raise(wids, _, seq_id, quiet) = &requests[1] {
+            if let Request::Raise(wids, _, seq_id) = &requests[1] {
                 assert_eq!(*wids, vec![WindowId::new(1, 5), WindowId::new(1, 6)]);
                 assert_eq!(*seq_id, seq(1));
-                assert_eq!(*quiet, Quiet::Yes);
             } else {
                 panic!("Expected Raise request for third batch");
             }
@@ -1106,7 +1089,7 @@ mod tests {
             // Verify first batch is processed last.
             // The focus_window should have been moved to the end.
             assert_eq!(requests.len(), 1);
-            if let Request::Raise(wids, _, seq_id, quiet) = &requests[0] {
+            if let Request::Raise(wids, _, seq_id) = &requests[0] {
                 assert_eq!(
                     *wids,
                     vec![
@@ -1116,7 +1099,6 @@ mod tests {
                     ]
                 );
                 assert_eq!(*seq_id, seq(1));
-                assert_eq!(*quiet, Quiet::No);
             } else {
                 panic!("Expected Raise request for first batch");
             }
@@ -1145,7 +1127,7 @@ mod tests {
             assert_eq!(requests.len(), 1);
             assert!(events_rx.try_recv().is_err());
 
-            // Completing the quiet raise advances to the focus batch, whose app
+            // Completing the non-focus raise advances to the focus batch, whose app
             // handle is missing. RaiseManager should report RaiseRequestFailed
             // and skip warping the mouse.
             raise_manager.handle_message(Event::RaiseCompleted {
@@ -1155,10 +1137,9 @@ mod tests {
             assert!(mouse_rx.try_recv().is_err());
             let (_, event) = events_rx.try_recv().expect("expected RaiseRequestFailed");
             match event {
-                reactor::Event::RaiseRequestFailed { windows, sequence_id, quiet } => {
+                reactor::Event::RaiseRequestFailed { windows, sequence_id } => {
                     assert_eq!(windows, vec![dead_focus]);
                     assert_eq!(sequence_id, seq(7));
-                    assert_eq!(quiet, Quiet::No);
                 }
                 other => panic!("unexpected event: {other:?}"),
             }
@@ -1187,7 +1168,7 @@ mod tests {
             // duplicate occurrences of the focus window are skipped.
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            assert_raise_request(&requests[0], WindowId::new(1, 3), 1, Quiet::Yes);
+            assert_raise_request(&requests[0], WindowId::new(1, 3), 1);
 
             raise_manager.handle_message(Event::RaiseCompleted {
                 window_id: WindowId::new(1, 3),
@@ -1197,10 +1178,9 @@ mod tests {
             // The focus batch contains the focus window once, at the end.
             let requests = collect_requests(&mut app_rx);
             assert_eq!(requests.len(), 1);
-            if let Request::Raise(wids, _, seq_id, quiet) = &requests[0] {
+            if let Request::Raise(wids, _, seq_id) = &requests[0] {
                 assert_eq!(*wids, vec![WindowId::new(1, 1), focus]);
                 assert_eq!(*seq_id, seq(1));
-                assert_eq!(*quiet, Quiet::No);
             } else {
                 panic!("Expected focus batch raise request, got {:?}", requests[0]);
             }

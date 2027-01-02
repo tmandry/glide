@@ -48,7 +48,7 @@ impl MainWindowTracker {
                 self.apps.remove(&pid);
                 return None;
             }
-            &Event::ApplicationActivated(pid, _, cause) => {
+            &Event::ApplicationActivated(pid, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.is_frontmost = true;
                 app.frontmost_cause = cause;
@@ -78,7 +78,7 @@ impl MainWindowTracker {
                 }
                 return None;
             }
-            &Event::ApplicationMainWindowChanged(pid, wid, _, cause) => {
+            &Event::ApplicationMainWindowChanged(pid, wid, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.main_window = wid;
                 // A later raise or user action can change the main window
@@ -166,9 +166,7 @@ mod tests {
     use test_log::test;
 
     use super::super::testing::{Apps, make_windows};
-    use super::super::{
-        Cause, Event, ExposeActive, LayoutManager, Quiet, Reactor, SpaceId, WindowId,
-    };
+    use super::super::{Cause, Event, ExposeActive, LayoutManager, Reactor, SpaceId, WindowId};
     use crate::actor::raise::SequenceId;
     use crate::sys::screen::CoordinateConverter;
     use crate::sys::window_server::{WindowServerInfo, WindowsOnScreen};
@@ -190,15 +188,10 @@ mod tests {
             visible_windows: vec![],
         };
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(
-            1,
-            Quiet::Yes,
-            Cause::Raise(SequenceId::new(1)),
-        ));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::No,
             Cause::Raise(SequenceId::new(2)),
         ));
         assert_eq!(
@@ -225,15 +218,10 @@ mod tests {
 
         let mut tracker = super::MainWindowTracker::default();
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(
-            1,
-            Quiet::No,
-            Cause::Raise(SequenceId::new(1)),
-        ));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::Yes,
             Cause::Raise(SequenceId::new(2)),
         ));
         assert_eq!(
@@ -243,11 +231,10 @@ mod tests {
 
         let mut tracker = super::MainWindowTracker::default();
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(1, Quiet::No, Cause::Other));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Other));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::Yes,
             Cause::Raise(SequenceId::new(2)),
         ));
         assert_eq!(
@@ -271,11 +258,7 @@ mod tests {
             main_window: Some(a1),
             visible_windows: vec![],
         });
-        let _ = tracker.handle_event(&ApplicationActivated(
-            1,
-            Quiet::Yes,
-            Cause::Raise(SequenceId::new(1)),
-        ));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         assert_eq!(tracker.handle_event(&ApplicationGloballyDeactivated(1)), None);
         assert_eq!(
             tracker.handle_event(&ApplicationGloballyActivated(1)),
@@ -312,13 +295,12 @@ mod tests {
 
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
-        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(2, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(2));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
@@ -326,7 +308,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
@@ -349,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn it_does_not_update_layout_for_quiet_raises() {
+    fn it_ignores_raise_reports_without_a_matching_focus_raise() {
         use Event::*;
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
@@ -377,38 +358,28 @@ mod tests {
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationGloballyActivated(2));
-        reactor.handle_event(ApplicationActivated(
-            2,
-            Quiet::Yes,
-            Cause::Raise(SequenceId::new(1)),
-        ));
+        reactor.handle_event(ApplicationActivated(2, Cause::Raise(SequenceId::new(1))));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
-            Quiet::Yes,
             Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
 
-        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(2, Cause::Other));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 1)),
-            Quiet::Yes,
             Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(Some(WindowId::new(2, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
-        reactor.handle_event(ApplicationActivated(
-            1,
-            Quiet::Yes,
-            Cause::Raise(SequenceId::new(1)),
-        ));
+        reactor.handle_event(ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         reactor.handle_event(ApplicationGloballyActivated(1));
         assert_eq!(Some(WindowId::new(1, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
@@ -416,7 +387,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(1, 2)), reactor.main_window());
@@ -465,7 +435,6 @@ mod tests {
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 3)],
             sequence_id,
-            quiet: Quiet::No,
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
         assert_eq!(
@@ -475,7 +444,6 @@ mod tests {
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 2)],
             sequence_id: SequenceId::new(sequence_id.as_u64() - 1),
-            quiet: Quiet::No,
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
         assert_eq!(
@@ -486,7 +454,6 @@ mod tests {
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 2)],
             sequence_id,
-            quiet: Quiet::No,
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
         assert_eq!(reactor.latest_focus_raise, None);
@@ -529,7 +496,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 3)));
@@ -538,7 +504,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
@@ -557,7 +522,6 @@ mod tests {
             reactor.handle_event(ApplicationMainWindowChanged(
                 1,
                 Some(WindowId::new(1, idx)),
-                Quiet::No,
                 Cause::Raise(sequence_id),
             ));
         }
@@ -603,7 +567,7 @@ mod tests {
             WindowsOnScreen::new(vec![]),
             ExposeActive(false),
         ));
-        reactor.handle_event(ApplicationActivated(3, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(3, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(3));
         reactor.handle_event(WindowsDiscovered {
             pid,

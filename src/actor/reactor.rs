@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 use tracing::{Span, debug, error, info, instrument, trace, warn};
 
 use super::mouse;
-use crate::actor::app::{AppInfo, AppThreadHandle, Cause, Quiet, Request, WindowInfo};
+use crate::actor::app::{AppInfo, AppThreadHandle, Cause, Request, WindowInfo};
 use crate::actor::layout::{self, LayoutCommand, LayoutEvent, LayoutManager, LayoutWindowInfo};
 use crate::actor::raise::{self, RaiseManager, RaiseRequest, SequenceId};
 use crate::actor::space_manager::{SpaceManager, SpaceState};
@@ -119,11 +119,11 @@ pub enum Event {
     },
     ApplicationTerminated(pid_t),
     ApplicationThreadTerminated(pid_t),
-    ApplicationActivated(pid_t, Quiet, #[serde(default)] Cause),
+    ApplicationActivated(pid_t, Cause),
     ApplicationDeactivated(pid_t),
     ApplicationGloballyActivated(pid_t),
     ApplicationGloballyDeactivated(pid_t),
-    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet, #[serde(default)] Cause),
+    ApplicationMainWindowChanged(pid_t, Option<WindowId>, Cause),
 
     WindowsDiscovered {
         pid: pid_t,
@@ -209,13 +209,11 @@ pub enum Event {
 
     /// A raise request failed. None of its windows will be raised.
     ///
-    /// `quiet` is the one the request was made with. A non-quiet request was
-    /// meant to move the focus, so the layout has to be reconciled with the
-    /// main window that is actually focused.
+    /// If the failed request was targeting the latest focus raise for a space,
+    /// the layout is reconciled with the main window that is actually focused.
     RaiseRequestFailed {
         windows: Vec<WindowId>,
         sequence_id: SequenceId,
-        quiet: Quiet,
     },
 
     /// A raise sequence timed out. Used by the raise manager to clean up
@@ -651,7 +649,7 @@ impl Reactor {
                 }
                 self.send_layout_event(LayoutEvent::AppClosed(pid));
             }
-            Event::ApplicationMainWindowChanged(_, Some(wid), _, _) => {
+            Event::ApplicationMainWindowChanged(_, Some(wid), _) => {
                 if !self.expose_active {
                     self.add_window_if_untracked(wid, &mut animation_focus_wids);
                 }
@@ -660,7 +658,7 @@ impl Reactor {
             | Event::ApplicationDeactivated(..)
             | Event::ApplicationGloballyActivated(..)
             | Event::ApplicationGloballyDeactivated(..)
-            | Event::ApplicationMainWindowChanged(_, None, _, _) => {
+            | Event::ApplicationMainWindowChanged(_, None, _) => {
                 // Handled by MainWindowTracker.
             }
             Event::WindowsDiscovered { pid, new, known_visible } => {
@@ -1033,7 +1031,7 @@ impl Reactor {
                 let msg = raise::Event::RaiseCompleted { window_id, sequence_id };
                 _ = self.raise_manager_tx.send((Span::current(), msg));
             }
-            Event::RaiseRequestFailed { windows, sequence_id, quiet: _ } => {
+            Event::RaiseRequestFailed { windows, sequence_id } => {
                 let msg = raise::Event::RaiseRequestFailed {
                     windows: windows.clone(),
                     sequence_id,
@@ -3214,14 +3212,8 @@ pub mod tests {
         let start = Instant::now();
         // Each saver is replaced after it is finished, so anything it is asked
         // to save is written.
-        let focus = |idx| {
-            Event::ApplicationMainWindowChanged(
-                1,
-                Some(WindowId::new(1, idx)),
-                Quiet::No,
-                Cause::Other,
-            )
-        };
+        let focus =
+            |idx| Event::ApplicationMainWindowChanged(1, Some(WindowId::new(1, idx)), Cause::Other);
 
         reactor.saver = Some(Saver::spawn(path.clone(), session.clone()));
         reactor.handle_event_at(focus(1), start);
@@ -3697,7 +3689,6 @@ pub mod tests {
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 2)],
             sequence_id,
-            quiet: Quiet::No,
         });
         assert!(matches!(
             raise_manager_rx.try_recv().map(|(_, event)| event),
