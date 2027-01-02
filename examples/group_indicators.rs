@@ -126,12 +126,8 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
         group_data_with_frame.frame = indicator_frame;
 
         let settings = glide_wm::config::Config::default().settings;
-        let mut indicator_view = GroupIndicatorNSView::new(
-            indicator_rect,
-            &settings.group_bars,
-            &settings.experimental.group_bars,
-            mtm,
-        );
+        let mut indicator_view =
+            GroupIndicatorNSView::new(indicator_rect, &settings.group_bars, mtm);
         indicator_view.update(group_data_with_frame);
 
         let indicator_rc = Rc::new(RefCell::new(indicator_view));
@@ -167,19 +163,15 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
     );
     let settings = glide_wm::config::Config::default().settings;
     let mut config = settings.group_bars;
-    let mut experimental = settings.experimental.group_bars;
-    experimental.style = GroupBarStyle::Glass;
-    experimental.show_titles = true;
-    experimental.show_icons = true;
+    config.style = GroupBarStyle::Glass;
+    config.show_titles = true;
+    config.show_icons = true;
     // Translucent colors let the glass show, and light text reads on the
     // dark demo window.
     let color = |c: &str| c.parse().unwrap();
     config.background_color = color("#FFFFFF33");
     config.selected_color = color("#0080FF99");
-    experimental.text_color = color("#FFFFFF");
-    experimental.inactive_text_color = color("#FFFFFFB3");
-    experimental.close_color = color("#FFFFFFCC");
-    experimental.close_background_color = color("#FFFFFF26");
+    config.text_color = color("#FFFFFF");
     // Colored stripes behind the bar give the glass something to show.
     for (i, hex) in ["#FF5F57", "#FEBC2E", "#28C840", "#0A84FF", "#BF5AF2"].iter().enumerate() {
         let stripe = NSView::initWithFrame(
@@ -216,8 +208,7 @@ fn create_content_view(mtm: MainThreadMarker) -> (Retained<NSView>, IndicatorDem
         (GroupKind::Horizontal, indicator_rect),
         (GroupKind::Vertical, vertical_rect),
     ] {
-        let mut indicator_view =
-            GroupIndicatorNSView::new(indicator_rect, &config, &experimental, mtm);
+        let mut indicator_view = GroupIndicatorNSView::new(indicator_rect, &config, mtm);
         indicator_view.update(GroupDisplayData {
             group_kind,
             selected_index: 0,

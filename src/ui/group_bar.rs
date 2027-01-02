@@ -31,7 +31,7 @@ use objc2_quartz_core::{
 };
 use redact::Secret;
 
-use crate::config::{Color, GroupBarStyle, GroupBars, GroupBarsExperimental};
+use crate::config::{Color, GroupBarStyle, GroupBars};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::window_server::WindowId;
 
@@ -103,6 +103,12 @@ const DRAG_THRESHOLD: f64 = 8.0;
 const DRAGGED_SELECTED_Z: f64 = 1.0;
 /// Z-position for the dragged tab's icon and title, above its highlight.
 const DRAGGED_LABEL_Z: f64 = 2.0;
+
+/// Alpha multipliers applied to `text_color` (and unselected tab icons).
+const INACTIVE_TAB_ALPHA: f64 = 0.7;
+const HOVER_ALPHA: f64 = 0.08;
+const CLOSE_ALPHA: f64 = 0.8;
+const CLOSE_BACKGROUND_ALPHA: f64 = 0.15;
 
 /// State for a tab press, drag, or pending drop.
 ///
@@ -242,7 +248,6 @@ fn set_font(layer: &CATextLayer, font: &NSFont) {
 /// Inner state for `ClickableIndicatorView`.
 pub struct IndicatorState {
     config: GroupBars,
-    experimental: GroupBarsExperimental,
     backdrop: Option<GlassBackdrop>,
     group_data: Option<GroupDisplayData>,
     background_layer: Option<Retained<CALayer>>,
@@ -267,10 +272,9 @@ enum UpdateKind {
 }
 
 impl IndicatorState {
-    fn new(config: &GroupBars, experimental: &GroupBarsExperimental) -> Self {
+    fn new(config: &GroupBars) -> Self {
         Self {
             config: config.clone(),
-            experimental: experimental.clone(),
             backdrop: None,
             group_data: None,
             background_layer: None,
@@ -359,19 +363,19 @@ impl CloseButton {
         Self { square, strokes }
     }
 
-    fn update(&self, frame: CGRect, config: &GroupBarsExperimental) {
+    fn update(&self, frame: CGRect, text_color: Color) {
         let side = frame.size.width;
         self.square.setFrame(frame);
         self.square.setCornerRadius(side * 0.25);
-        self.square
-            .setBackgroundColor(Some(&config.close_background_color.to_nscolor().CGColor()));
-        let stroke_color = config.close_color;
+        let bg_color = text_color.scale_alpha(CLOSE_BACKGROUND_ALPHA).to_nscolor();
+        self.square.setBackgroundColor(Some(&bg_color.CGColor()));
+        let stroke_color = text_color.scale_alpha(CLOSE_ALPHA).to_nscolor();
         const STROKE_WIDTH: f64 = 1.5;
         for stroke in &self.strokes {
             stroke.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(side * 0.5, STROKE_WIDTH)));
             stroke.setPosition(CGPoint::new(side / 2.0, side / 2.0));
             stroke.setCornerRadius(STROKE_WIDTH / 2.0);
-            stroke.setBackgroundColor(Some(&stroke_color.to_nscolor().CGColor()));
+            stroke.setBackgroundColor(Some(&stroke_color.CGColor()));
         }
         self.square.setHidden(false);
     }
@@ -434,7 +438,7 @@ objc2::define_class!(
             };
             // The button only shows on the hovered tab.
             let on_close_button = state.hovered_index == Some(segment_index)
-                && state.experimental.shows_labels()
+                && state.config.shows_labels()
                 && Self::close_button_frame(group_data, bounds, segment_index)
                     .is_some_and(|frame| frame.contains(location));
             let callback = if on_close_button {
@@ -756,13 +760,8 @@ impl ClickableIndicatorView {
 }
 
 impl GroupIndicatorNSView {
-    pub fn new(
-        frame: CGRect,
-        config: &GroupBars,
-        experimental: &GroupBarsExperimental,
-        mtm: MainThreadMarker,
-    ) -> Self {
-        let state = IndicatorState::new(config, experimental);
+    pub fn new(frame: CGRect, config: &GroupBars, mtm: MainThreadMarker) -> Self {
+        let state = IndicatorState::new(config);
         let view = ClickableIndicatorView::alloc(mtm).set_ivars(RefCell::new(state));
         // The view fills `root`, which takes `frame`.
         let bounds = CGRect::new(CGPoint::ZERO, frame.size);
@@ -826,12 +825,11 @@ impl GroupIndicatorNSView {
         }
     }
 
-    pub fn set_config(&mut self, config: &GroupBars, experimental: &GroupBarsExperimental) {
+    pub fn set_config(&mut self, config: &GroupBars) {
         {
             let mut state = self.view.ivars().borrow_mut();
             state.config = config.clone();
-            state.experimental = experimental.clone();
-            if !experimental.mouse {
+            if !config.mouse {
                 // No mouseExited or mouseUp arrives once the bar ignores the mouse.
                 state.hovered_index = None;
                 state.drag = None;
@@ -893,7 +891,7 @@ impl ClickableIndicatorView {
             return;
         };
         let mut state = self.ivars().borrow_mut();
-        match (state.experimental.style, &state.backdrop) {
+        match (state.config.style, &state.backdrop) {
             (GroupBarStyle::Glass, None) => {
                 let backdrop = GlassBackdrop::new(root.bounds(), MainThreadMarker::from(self));
                 fill_superview(backdrop.view());
@@ -992,9 +990,7 @@ impl IndicatorState {
     fn update_hover_layers(&mut self, parent_layer: &CALayer, bounds: CGRect) {
         let hovered =
             self.group_data.as_ref().zip(self.hovered_index).filter(|(group_data, index)| {
-                self.experimental.shows_labels()
-                    && *index < group_data.tabs.len()
-                    && !self.is_dragging()
+                self.config.shows_labels() && *index < group_data.tabs.len() && !self.is_dragging()
             });
         let close_frame = hovered.and_then(|(group_data, index)| {
             ClickableIndicatorView::close_button_frame(group_data, bounds, index)
@@ -1006,7 +1002,7 @@ impl IndicatorState {
             Some(frame) => {
                 self.close_button
                     .get_or_insert_with(|| CloseButton::new(parent_layer))
-                    .update(frame, &self.experimental);
+                    .update(frame, self.config.text_color);
             }
             None => {
                 if let Some(button) = &self.close_button {
@@ -1027,7 +1023,7 @@ impl IndicatorState {
                 hover_layer.setFrame(ClickableIndicatorView::calculate_segment_frame(
                     group_data, bounds, index,
                 ));
-                let hover_color = self.experimental.hover_color.to_nscolor();
+                let hover_color = self.config.text_color.scale_alpha(HOVER_ALPHA).to_nscolor();
                 hover_layer.setBackgroundColor(Some(&hover_color.CGColor()));
                 hover_layer.setHidden(!highlight);
             }
@@ -1048,9 +1044,9 @@ impl IndicatorState {
         bounds: CGRect,
         scale: f64,
     ) {
-        let show_titles = self.experimental.show_titles;
-        let show_icons = self.experimental.show_icons;
-        let wanted = if self.experimental.shows_labels() {
+        let show_titles = self.config.show_titles;
+        let show_icons = self.config.show_icons;
+        let wanted = if self.config.shows_labels() {
             group_data.tabs.len()
         } else {
             0
@@ -1085,8 +1081,8 @@ impl IndicatorState {
         };
         let regular = NSFont::systemFontOfSize(font_size);
         let bold = NSFont::boldSystemFontOfSize(font_size);
-        let text_color = self.experimental.text_color;
-        let inactive_text_color = self.experimental.inactive_text_color;
+        let text_color = self.config.text_color;
+        let inactive_text_color = text_color.scale_alpha(INACTIVE_TAB_ALPHA);
 
         for (index, (layers, tab)) in self.label_layers.iter().zip(&group_data.tabs).enumerate() {
             let is_active = index == group_data.selected_index;
@@ -1110,7 +1106,11 @@ impl IndicatorState {
                 layers.icon.setFrame(frame);
                 // SAFETY: CALayer accepts an NSImage as its contents.
                 unsafe { layers.icon.setContents(Some(icon.as_ref() as &AnyObject)) };
-                layers.icon.setOpacity(if is_active { 1.0 } else { 0.7 });
+                layers.icon.setOpacity(if is_active {
+                    1.0
+                } else {
+                    INACTIVE_TAB_ALPHA as f32
+                });
             }
 
             layers.title.setHidden(!show_titles);
@@ -1297,10 +1297,7 @@ mod tests {
     fn updating_with_changed_tabs_cancels_drag_and_snaps_pending_drop() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0));
         let config = crate::config::Config::default();
-        let mut state = IndicatorState::new(
-            &config.settings.group_bars,
-            &config.settings.experimental.group_bars,
-        );
+        let mut state = IndicatorState::new(&config.settings.group_bars);
         let group = |ids: &[u32], selected_index| GroupDisplayData {
             group_kind: GroupKind::Horizontal,
             selected_index,
@@ -1343,12 +1340,9 @@ mod tests {
     fn dragged_tab_layers_above_displaced_tabs() {
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0));
         let mut config = crate::config::Config::default();
-        config.settings.experimental.group_bars.show_titles = true;
+        config.settings.group_bars.show_titles = true;
         let parent_layer = CALayer::layer();
-        let mut state = IndicatorState::new(
-            &config.settings.group_bars,
-            &config.settings.experimental.group_bars,
-        );
+        let mut state = IndicatorState::new(&config.settings.group_bars);
         state.group_data = Some(GroupDisplayData {
             group_kind: GroupKind::Horizontal,
             selected_index: 0,

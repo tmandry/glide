@@ -138,12 +138,10 @@ impl GroupBars {
             }
             Event::ConfigChanged(config) => {
                 let (new, old) = (&config.settings, &self.config.settings);
-                if new.group_bars != old.group_bars
-                    || new.experimental.group_bars != old.experimental.group_bars
-                {
+                if new.group_bars != old.group_bars {
                     for indicator in self.indicators.values_mut().flat_map(|i| i.values_mut()) {
-                        indicator.view.set_config(&new.group_bars, &new.experimental.group_bars);
-                        indicator.window.setIgnoresMouseEvents(!new.experimental.group_bars.mouse);
+                        indicator.view.set_config(&new.group_bars);
+                        indicator.window.setIgnoresMouseEvents(!new.group_bars.mouse);
                     }
                 }
                 self.config = config;
@@ -191,7 +189,7 @@ impl GroupBars {
     }
 
     fn handle_title_changed(&mut self, wid: WindowId, title: Secret<String>) {
-        if !self.config.settings.experimental.group_bars.show_titles {
+        if !self.config.settings.group_bars.show_titles {
             return;
         }
         for indicator in self.indicators.values_mut().flat_map(|i| i.values_mut()) {
@@ -234,7 +232,7 @@ impl GroupBars {
             }
         };
 
-        let labels = &self.config.settings.experimental.group_bars;
+        let labels = &self.config.settings.group_bars;
         let (show_titles, show_icons) = (labels.show_titles, labels.show_icons);
         let tabs = group
             .windows
@@ -252,13 +250,8 @@ impl GroupBars {
 
         let space_indicators = self.indicators.entry(space_id).or_default();
         let indicator = space_indicators.entry(group.node_id).or_insert_with(|| {
-            let settings = &self.config.settings;
-            let mut view = GroupIndicatorNSView::new(
-                CGRect::ZERO,
-                &settings.group_bars,
-                &settings.experimental.group_bars,
-                self.mtm,
-            );
+            let group_bars = &self.config.settings.group_bars;
+            let mut view = GroupIndicatorNSView::new(CGRect::ZERO, group_bars, self.mtm);
             let windows = Rc::new(RefCell::new(Vec::new()));
             let node_id = group.node_id;
             // Sends `event` with the window of the clicked tab.
@@ -289,7 +282,7 @@ impl GroupBars {
                 }
             }));
             let window = make_indicator_window(self.mtm);
-            window.setIgnoresMouseEvents(!settings.experimental.group_bars.mouse);
+            window.setIgnoresMouseEvents(!group_bars.mouse);
             window.setContentView(Some(view.view()));
             Indicator {
                 view,

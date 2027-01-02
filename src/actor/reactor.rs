@@ -1589,7 +1589,7 @@ impl Reactor {
             let (result, groups) =
                 self.layout.calculate_layout_and_groups(space, screen.frame, &self.config, now);
 
-            let titles = if self.config.settings.experimental.group_bars.show_titles {
+            let titles = if self.config.settings.group_bars.show_titles {
                 groups
                     .iter()
                     .flat_map(|group| &group.windows)
