@@ -14,8 +14,8 @@ use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSImage, NSNormalWindowLevel,
-    NSRunningApplication, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSImage, NSNormalWindowLevel, NSPanel,
+    NSRunningApplication, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::NSZeroRect;
@@ -70,7 +70,7 @@ pub struct GroupBars {
 
 struct Indicator {
     view: GroupIndicatorNSView,
-    window: Retained<NSWindow>,
+    window: Retained<NSPanel>,
     /// The window shown by each tab, shared with the click callback.
     windows: Rc<RefCell<Vec<WindowId>>>,
 }
@@ -312,7 +312,7 @@ impl GroupBars {
                 // TODO: There's a risk that we're no longer on the space we think
                 // we're on and this will cause the indicator to be assigned to the
                 // wrong space (potentially multiple spaces because it is floating).
-                indicator.window.makeKeyAndOrderFront(None);
+                indicator.window.orderFront(None);
             }
         } else {
             indicator.window.orderOut(None);
@@ -323,13 +323,13 @@ impl GroupBars {
     }
 }
 
-fn make_indicator_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+fn make_indicator_window(mtm: MainThreadMarker) -> Retained<NSPanel> {
     // TODO: This shoould probably happen at the UI layer instead of the actor.
     let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
+        NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
             NSZeroRect,
-            NSWindowStyleMask::Borderless,
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             true,
         )
@@ -338,7 +338,9 @@ fn make_indicator_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     // window.close().
     unsafe { window.setReleasedWhenClosed(false) };
 
-    // Configure as overlay window
+    // Configure as overlay window.
+    // `NSPanel` hides when its app is inactive by default, and Glide is rarely active.
+    window.setHidesOnDeactivate(false);
     window.setLevel(NSFloatingWindowLevel);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
     window.setOpaque(false);
