@@ -1,7 +1,7 @@
 // Copyright The Glide Authors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Simulator scenarios for raise requests, focus races, and `Quiet` attribution.
+//! Simulator scenarios for raise requests, focus races, and `Cause` attribution.
 
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use super::{Action, Harness, Schedule, screen};
 use crate::actor::layout::LayoutCommand;
 use crate::actor::raise;
 use crate::model::Direction;
-use crate::testing::sim::{FocusReport, Quiet};
+use crate::testing::sim::{Cause, FocusReport};
 
 /// Open each app with its windows, in order, then start Glide. The last app is
 /// frontmost and its last window has the keyboard focus.
@@ -197,7 +197,7 @@ fn raises_across_apps_with_time_between_end_on_the_last_one() {
 /// Raising the tiled windows when focus leaves a floating window asks app A to
 /// raise A1 and A2 in one request, with the selected one last.
 #[test]
-fn only_the_last_window_of_a_raise_is_reported() {
+fn all_windows_of_a_raise_share_its_cause() {
     for selected in ["A1", "A2"] {
         Schedule::each(|schedule| {
             let mut sim = row(schedule, &[("A", &["A1", "A2"]), ("B", &["B1", "B2"])]);
@@ -214,19 +214,26 @@ fn only_the_last_window_of_a_raise_is_reported() {
             assert_eq!(sim.key_window().as_deref(), Some("B2"), "{schedule:?}");
             sim.clear_actions();
             let reports = sim.focus_reports_from_app_actors().len();
+            let history_len = sim.selection_history().len();
             sim.command(LayoutCommand::ToggleFocusFloating);
             sim.run();
 
             let context = format!("{schedule:?} selecting {selected}");
             assert_eq!(sim.key_window().as_deref(), Some(selected), "{context}");
             assert_eq!(sim.selected().as_deref(), Some(selected), "{context}");
+            assert!(
+                sim.selection_history()[history_len..].iter().all(|t| t == selected),
+                "{context}: {:?}",
+                &sim.selection_history()[history_len..]
+            );
             let raised = raised(&sim);
             let a_raises: Vec<_> = raised.iter().filter(|t| t.starts_with('A')).collect();
             assert_eq!(a_raises.len(), 2, "{context}: {raised:?}");
             assert_eq!(a_raises[1], selected, "{context}: {raised:?}");
 
-            // Only the selected window's main-window change is reported with
-            // `Quiet::No`. The two apps' actors may report in either order.
+            // Every report produced by the raise carries the same
+            // `Cause::Raise(seq)`. The two apps' actors may report in either
+            // order.
             let other = if selected == "A1" { "A2" } else { "A1" };
             let reports = &sim.focus_reports_from_app_actors()[reports..];
             let (from_a, from_b): (Vec<_>, Vec<_>) =
@@ -235,17 +242,17 @@ fn only_the_last_window_of_a_raise_is_reported() {
                         name.starts_with('A')
                     }
                 });
-            assert_eq!(
-                from_b,
-                [FocusReport::Window("B1".into(), Quiet::Yes)],
-                "{context}"
-            );
+            let [FocusReport::Window(b_title, Cause::Raise(seq))] = from_b.as_slice() else {
+                panic!("{context}: expected single raise report for B1, got {from_b:?}");
+            };
+            assert_eq!(b_title, "B1", "{context}");
+            let seq = *seq;
             assert_eq!(
                 from_a,
                 [
-                    FocusReport::App("A".into(), Quiet::Yes),
-                    FocusReport::Window(other.into(), Quiet::Yes),
-                    FocusReport::Window(selected.into(), Quiet::No),
+                    FocusReport::App("A".into(), Cause::Raise(seq)),
+                    FocusReport::Window(other.into(), Cause::Raise(seq)),
+                    FocusReport::Window(selected.into(), Cause::Raise(seq)),
                 ],
                 "{context}"
             );
@@ -254,7 +261,7 @@ fn only_the_last_window_of_a_raise_is_reported() {
 }
 
 #[test]
-fn an_activation_after_its_deadline_is_not_quiet() {
+fn an_activation_after_its_deadline_has_cause_other() {
     Schedule::each(|schedule| {
         let mut sim = row(schedule, &[("A", &["A1", "A2"]), ("B", &["B1", "B2"])]);
         sim.expect_floating("B2");
@@ -267,9 +274,9 @@ fn an_activation_after_its_deadline_is_not_quiet() {
         let reports = sim.focus_reports_from_app_actors().len();
 
         // Delay A enough that its activation arrives after the raise timeout
-        // (reported with `Quiet::No`), but not so much that the raise times out
-        // before requesting activation. Depending on the schedule, the raise
-        // times out either before or after A raises A1 and A2.
+        // (reported with `Cause::Other`), but not so much that the raise times
+        // out before requesting activation. Depending on the schedule, the
+        // raise times out either before or after A raises A1 and A2.
         let delay = raise::TIMEOUT_DURATION * 3 / 10;
         assert!(delay * 3 < raise::TIMEOUT_DURATION);
         let a = sim.app("A");
@@ -279,15 +286,23 @@ fn an_activation_after_its_deadline_is_not_quiet() {
 
         assert_eq!(sim.key_window().as_deref(), Some("A2"), "{schedule:?}");
         let reports = &sim.focus_reports_from_app_actors()[reports..];
-        let activated = [
-            FocusReport::Window("B1".into(), Quiet::Yes),
-            FocusReport::App("A".into(), Quiet::No),
-        ];
+        let FocusReport::Window(b_title, Cause::Raise(seq)) = &reports[0] else {
+            panic!(
+                "{schedule:?}: expected raise report for B1, got {:?}",
+                reports[0]
+            );
+        };
+        assert_eq!(b_title, "B1", "{schedule:?}");
+        let seq = *seq;
+        assert_eq!(
+            reports[1],
+            FocusReport::App("A".into(), Cause::Other),
+            "{schedule:?}"
+        );
         let raised = [
-            FocusReport::Window("A1".into(), Quiet::Yes),
-            FocusReport::Window("A2".into(), Quiet::No),
+            FocusReport::Window("A1".into(), Cause::Raise(seq)),
+            FocusReport::Window("A2".into(), Cause::Raise(seq)),
         ];
-        assert_eq!(reports[..2], activated, "{schedule:?}");
         assert!(
             reports[2..].is_empty() || reports[2..] == raised,
             "{schedule:?}: {reports:?}"

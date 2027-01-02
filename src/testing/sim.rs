@@ -35,7 +35,7 @@ use objc2_core_foundation::CGRect;
 use self::glide::{Actor, Glide};
 pub use self::mac::{Action, WindowTraits};
 use self::mac::{Mac, MissionControl, Notification};
-pub use crate::actor::app::Quiet;
+pub use crate::actor::app::Cause;
 use crate::actor::layout::LayoutCommand;
 use crate::actor::reactor;
 use crate::sys::app::pid_t;
@@ -129,11 +129,11 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 /// A focus event sent by an app actor to the reactor (`ApplicationActivated` or
-/// `ApplicationMainWindowChanged`), paired with its [`Quiet`] classification.
+/// `ApplicationMainWindowChanged`), paired with its [`Cause`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum FocusReport {
-    App(String, Quiet),
-    Window(String, Quiet),
+    App(String, Cause),
+    Window(String, Cause),
 }
 
 pub struct Sim {
