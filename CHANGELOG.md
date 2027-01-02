@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.2.20](https://github.com/tmandry/glide/compare/v0.2.19...v0.2.20) (2027-01-02)
+
+
+### Features
+
+* Add position and size options to toggle_window_floating ([5526866](https://github.com/tmandry/glide/commit/5526866752889a1e676d3302b84ac9e32311052d))
+* Add position and size options to toggle_window_floating ([b1bde4b](https://github.com/tmandry/glide/commit/b1bde4b3e4fa08c4c227e057e09682256aa3259d))
+* Enable interactive labeled group bars by default ([3e82a5a](https://github.com/tmandry/glide/commit/3e82a5a9ca64ed9fc615381342dbc8edac2b385c))
+* Move new group bar settings out of experimental ([32aa6d7](https://github.com/tmandry/glide/commit/32aa6d78b70eb898ff60c370d5dc054b03c03019))
+
+
+### Bug Fixes
+
+* Allow 10s to register AX notifications after startup ([5bf82ea](https://github.com/tmandry/glide/commit/5bf82eaf332ac183eba398e298a051edacd0958d))
+* Clean up stale floating state on window and app close ([8a75fec](https://github.com/tmandry/glide/commit/8a75fecf28d0d80eb445d903e512f2c6ea01aa9a))
+* Clear known_apps when app thread initialization fails ([dc5b3ec](https://github.com/tmandry/glide/commit/dc5b3ec407e7a8d84b2293eb95ca8fdee2419c3a))
+* Draw dragged group bar tab over displaced tabs ([cddbf2a](https://github.com/tmandry/glide/commit/cddbf2a7f80cc824e092c9cffa3085b14b507507))
+* Ignore stale focus reports from superseded raises ([8658625](https://github.com/tmandry/glide/commit/86586252b8211465c3d57fdd9349c2585b68f1b8))
+* Keep thin glass group bars at their configured size ([31da3a3](https://github.com/tmandry/glide/commit/31da3a312b58c63233ec4de911a54dadb15c073b))
+* Prevent toggle_focus_floating from getting stuck after a floating app quits ([80f81bd](https://github.com/tmandry/glide/commit/80f81bddba12138c17dba4aad311646795766184))
+* Reconcile focus when raise focus target is missing ([9210c76](https://github.com/tmandry/glide/commit/9210c76df4fd0e9f29993ca3c2c9c997b4bda934))
+* Recover apps whose AX registration times out during launch ([633813c](https://github.com/tmandry/glide/commit/633813c393deb208977a40b1f3b8350704de6bde))
+* Restore selection when a raise is cancelled before app activation ([f6838c5](https://github.com/tmandry/glide/commit/f6838c5a50ab4efa00a84259afdd4badf0fb7fb8))
+* Use non-activating panels and respect configured thickness for group bars ([2b10911](https://github.com/tmandry/glide/commit/2b10911cf855dd77462e5314c0724b86526f75c8))
+* Use non-activating panels for group bars ([9e3f2f5](https://github.com/tmandry/glide/commit/9e3f2f58f468c231cefe7ae67a02b92cc1db9799))
+
+
+### Improvements
+
+* Make group bars thicker when their tabs are labeled ([9f6903f](https://github.com/tmandry/glide/commit/9f6903fd304d9895f6983d39a2805951a0ce1ecb))
+* Show where a dragged tab will land ([ac7fde2](https://github.com/tmandry/glide/commit/ac7fde21e1e690dd09968b2586cf3c81c767af4e))
+* Start group bar animation immediately on tab click ([3fc6665](https://github.com/tmandry/glide/commit/3fc66655bed426f4ae04ef0b35c27f8894201adc))
+
+
+### Documentation
+
+* Clarify when to skip PR release blurbs ([bfb16c4](https://github.com/tmandry/glide/commit/bfb16c408c52574c9ab16f05d8b3dc944a201155))
+* Preserve original voice in ARCHITECTURE.md and CONTRIBUTING.md ([d15569c](https://github.com/tmandry/glide/commit/d15569ce94e9b775bf20ce37b4dc709aa4805a16))
+* Refine ARCHITECTURE.md, CONTRIBUTING.md, and agents.md ([dba8642](https://github.com/tmandry/glide/commit/dba8642863773fcfd3fa12f44f94dd85d57f4347))
+* Tighten comment guidelines in agents.md ([f5d9f0a](https://github.com/tmandry/glide/commit/f5d9f0a2d1756eed9d9ce639fb321796545c9669))
+* Tighten comment guidelines in agents.md ([fbc7bf7](https://github.com/tmandry/glide/commit/fbc7bf72e2df6813053e23bcafea2bfb1d3b0fa6))
+* Trim off-topic and redundant details in ARCHITECTURE.md ([eb04851](https://github.com/tmandry/glide/commit/eb048517c27025133cd90f5601d0a430f890e1b7))
+* Update ARCHITECTURE.md, CONTRIBUTING.md, and agents.md ([f7b6055](https://github.com/tmandry/glide/commit/f7b6055e57d46dce701435be24010c366ed3968c))
+
 ## [0.2.19](https://github.com/tmandry/glide/compare/v0.2.18...v0.2.19) (2026-12-09)
 
 This release adds left/right modifier key bindings, a menu bar warning when
