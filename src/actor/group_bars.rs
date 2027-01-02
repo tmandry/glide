@@ -73,6 +73,8 @@ struct Indicator {
     window: Retained<NSPanel>,
     /// The window shown by each tab, shared with the click callback.
     windows: Rc<RefCell<Vec<WindowId>>>,
+    /// Last AppKit frame applied to `window`.
+    frame: Option<CGRect>,
 }
 
 impl Drop for Indicator {
@@ -289,10 +291,19 @@ impl GroupBars {
             let window = make_indicator_window(self.mtm);
             window.setIgnoresMouseEvents(!settings.experimental.group_bars.mouse);
             window.setContentView(Some(view.view()));
-            Indicator { view, window, windows }
+            Indicator {
+                view,
+                window,
+                windows,
+                frame: None,
+            }
         });
-        if let Some(frame) = self.coordinate_converter.convert_rect(group.indicator_frame) {
+        if let Some(frame) = self.coordinate_converter.convert_rect(group.indicator_frame)
+            && indicator.frame != Some(frame)
+        {
+            indicator.view.set_size(frame.size);
             indicator.window.setFrame_display(frame, false);
+            indicator.frame = Some(frame);
         }
         indicator.view.update(GroupDisplayData {
             group_kind,

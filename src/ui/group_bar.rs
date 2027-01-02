@@ -19,8 +19,9 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AnyThread, DeclaredClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSFont, NSGlassEffectView, NSImage,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+    NSLayoutConstraint, NSLayoutPriorityDefaultHigh, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFType, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSString};
@@ -565,7 +566,13 @@ pub struct GroupIndicatorNSView {
 /// The material drawn behind the segments when `style = "glass"`.
 enum GlassBackdrop {
     /// Liquid Glass, macOS 26 and later.
-    Glass(Retained<NSGlassEffectView>),
+    Glass {
+        view: Retained<NSGlassEffectView>,
+        /// Size constraints above `NSLayoutPriorityDefaultHigh` to override
+        /// `NSGlassEffectView`'s internal 10pt compression resistance.
+        width: Retained<NSLayoutConstraint>,
+        height: Retained<NSLayoutConstraint>,
+    },
     /// A behind-window blur, for earlier versions of macOS.
     Blur(Retained<NSVisualEffectView>),
 }
@@ -573,10 +580,15 @@ enum GlassBackdrop {
 impl GlassBackdrop {
     fn new(frame: CGRect, mtm: MainThreadMarker) -> Self {
         if AnyClass::get(c"NSGlassEffectView").is_some() {
-            GlassBackdrop::Glass(NSGlassEffectView::initWithFrame(
-                NSGlassEffectView::alloc(mtm),
-                frame,
-            ))
+            let view = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
+            let width = view.widthAnchor().constraintEqualToConstant(frame.size.width);
+            let height = view.heightAnchor().constraintEqualToConstant(frame.size.height);
+            let priority = NSLayoutPriorityDefaultHigh + 50.0;
+            width.setPriority(priority);
+            height.setPriority(priority);
+            width.setActive(true);
+            height.setActive(true);
+            GlassBackdrop::Glass { view, width, height }
         } else {
             let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
             view.setMaterial(NSVisualEffectMaterial::HUDWindow);
@@ -589,8 +601,15 @@ impl GlassBackdrop {
 
     fn view(&self) -> &NSView {
         match self {
-            GlassBackdrop::Glass(v) => v,
+            GlassBackdrop::Glass { view, .. } => view,
             GlassBackdrop::Blur(v) => v,
+        }
+    }
+
+    fn set_size(&self, size: CGSize) {
+        if let GlassBackdrop::Glass { width, height, .. } = self {
+            width.setConstant(size.width);
+            height.setConstant(size.height);
         }
     }
 
@@ -601,9 +620,9 @@ impl GlassBackdrop {
     #[must_use]
     fn set_appearance(&self, corner_radius: f64, tint: &Color) -> bool {
         match self {
-            GlassBackdrop::Glass(v) => {
-                v.setCornerRadius(corner_radius);
-                v.setTintColor(Some(&tint.to_nscolor()));
+            GlassBackdrop::Glass { view, .. } => {
+                view.setCornerRadius(corner_radius);
+                view.setTintColor(Some(&tint.to_nscolor()));
                 false
             }
             GlassBackdrop::Blur(v) => {
@@ -781,6 +800,13 @@ impl GroupIndicatorNSView {
 
     pub fn view(&self) -> &NSView {
         &self.root
+    }
+
+    /// Update the backdrop size constraints before resizing the hosting window.
+    pub fn set_size(&self, size: CGSize) {
+        if let Some(backdrop) = &self.view.ivars().borrow().backdrop {
+            backdrop.set_size(size);
+        }
     }
 
     pub fn update(&mut self, group_data: GroupDisplayData) {
