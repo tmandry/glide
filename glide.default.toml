@@ -49,7 +49,7 @@ group_bars.border_width = 0.5
 # Corner radius of the bar (in points).
 group_bars.corner_radius = 4
 # Bar style: "solid" or "glass". Translucent colors work best with "glass".
-group_bars.style = "solid"
+group_bars.style = "glass"
 # Enable clicking, dragging, and closing tabs with the mouse.
 group_bars.mouse = true
 # Show window titles and app icons in tabs.
