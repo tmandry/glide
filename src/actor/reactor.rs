@@ -999,11 +999,9 @@ impl Reactor {
                 if !self.windows.contains_key(&wid) {
                     return;
                 }
-                self.handle_layout_response_with_context(
-                    layout::EventResponse {
-                        focus_window: Some(wid),
-                        ..Default::default()
-                    },
+                let spaces = self.screens.iter().flat_map(|screen| screen.space).collect();
+                self.send_layout_event_with_context(
+                    LayoutEvent::SelectWindow { spaces, wid },
                     ResponseContext {
                         from_mouse: true,
                         ..Default::default()
@@ -1011,7 +1009,7 @@ impl Reactor {
                 );
             }
             Event::GroupBarTabMoved { space_id, tab, onto } => {
-                self.send_layout_event(LayoutEvent::GroupTabMoved { space_id, tab, onto });
+                self.send_layout_event(LayoutEvent::MoveGroupChild { space_id, window: tab, onto });
             }
             Event::GroupBarTabCloseClicked(wid) => {
                 if self.windows.contains_key(&wid)
@@ -3585,14 +3583,46 @@ pub mod tests {
 
         let (raise_manager_tx, mut raise_manager_rx) = mpsc::unbounded_channel();
         reactor.raise_manager_tx = raise_manager_tx;
+        let (group_indicators_tx, mut group_indicators_rx) = crate::actor::channel();
+        reactor.group_indicators_tx = group_indicators_tx;
 
         reactor.handle_event(GroupBarTabClicked(WindowId::new(1, 2)));
         let event =
             raise_manager_rx.try_recv().expect("tab click should produce a raise request").1;
-        let raise::Event::RaiseRequest(RaiseRequest { focus_window, .. }) = event else {
+        let raise::Event::RaiseRequest(RaiseRequest { focus_window, sequence_id, .. }) = event
+        else {
             panic!("unexpected raise event: {event:?}");
         };
         assert_eq!(focus_window.map(|(wid, _)| wid), Some(WindowId::new(1, 2)));
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+        let group_bars::Event::GroupsUpdated { groups, .. } = group_indicators_rx
+            .try_recv()
+            .expect("tab click should update group bars immediately")
+            .1
+        else {
+            panic!("expected GroupsUpdated");
+        };
+        assert_eq!(groups[0].selected_index, 1);
+
+        // If the raise fails, selection and group bar state revert to the main window.
+        reactor.handle_event(RaiseRequestFailed {
+            windows: vec![WindowId::new(1, 2)],
+            sequence_id,
+            quiet: Quiet::No,
+        });
+        assert!(matches!(
+            raise_manager_rx.try_recv().map(|(_, event)| event),
+            Ok(raise::Event::RaiseRequestFailed { .. })
+        ));
+        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
+        let group_bars::Event::GroupsUpdated { groups, .. } = group_indicators_rx
+            .try_recv()
+            .expect("failed raise should update group bars back to main window")
+            .1
+        else {
+            panic!("expected GroupsUpdated");
+        };
+        assert_eq!(groups[0].selected_index, 0);
 
         reactor.handle_event(GroupBarTabClicked(WindowId::new(1, 3)));
         assert!(
