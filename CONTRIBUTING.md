@@ -39,12 +39,15 @@ This list is a work in progress, and we don't always live up to these values tod
 
 ## Release notes
 
-For user-facing changes, include a short description in your PR of what changes
-for users and how to use the feature. This description is input to the release-note
-automation, not the final release note; related changes may be combined and the
-wording edited. See the [release-note guidelines](docs/release-notes.md). You can
-also suggest wording or corrections on the open release PR; the maintainer reviews
-the notes before release.
+For user-facing changes that belong in the next release, include a short
+description in your PR of what changes for users and how to use the feature.
+Skip this for fixes to unreleased features and minor polish on experimental
+features (major bug fixes for shipped experimental features can still include
+one). This description is input to the release-note automation, not the final
+release note; related changes may be combined and the wording edited. See the
+[release-note guidelines](docs/release-notes.md). You can also suggest wording
+or corrections on the open release PR; the maintainer reviews the notes before
+release.
 
 ## Development process
 
