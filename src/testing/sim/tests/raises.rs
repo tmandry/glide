@@ -381,3 +381,38 @@ fn a_slow_app_in_a_raise_across_apps_does_not_take_the_focus() {
         });
     }
 }
+
+#[test]
+fn toggle_focus_floating_after_closing_last_focused_floating_window() {
+    Schedule::each(|schedule| {
+        let mut sim = row(schedule, &[("A", &["A1"]), ("B", &["B1"]), ("C", &["C1"])]);
+        // Float B1 first, then A1 so last_floating_focus points to A1.
+        sim.click_window("B1");
+        sim.run();
+        sim.expect_floating("B1");
+        sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
+        sim.run();
+
+        sim.click_window("A1");
+        sim.run();
+        sim.expect_floating("A1");
+        sim.command(LayoutCommand::ToggleWindowFloating(Default::default()));
+        sim.run();
+
+        // Close A1, focus the tiled window C1, then toggle to floating and back.
+        sim.close_window("A1");
+        sim.run();
+        sim.click_window("C1");
+        sim.run();
+        assert_eq!(sim.key_window().as_deref(), Some("C1"), "{schedule:?}");
+
+        sim.command(LayoutCommand::ToggleFocusFloating);
+        sim.run();
+        assert_eq!(sim.key_window().as_deref(), Some("B1"), "{schedule:?}");
+
+        sim.command(LayoutCommand::ToggleFocusFloating);
+        sim.run();
+        assert_eq!(sim.key_window().as_deref(), Some("C1"), "{schedule:?}");
+        assert_eq!(sim.selected().as_deref(), Some("C1"), "{schedule:?}");
+    });
+}

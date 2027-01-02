@@ -693,12 +693,19 @@ impl LayoutManager {
             }
             LayoutEvent::AppsRunningUpdated(hash_set) => {
                 self.tree.retain_apps(|pid| hash_set.contains(&pid));
+                self.floating_windows.retain(|wid| hash_set.contains(&wid.pid));
+                self.active_floating_windows.retain_apps(|pid| hash_set.contains(&pid));
                 self.floating_restore_frames.retain(|wid, _| hash_set.contains(&wid.pid));
+                self.focused_window.take_if(|wid| !hash_set.contains(&wid.pid));
+                self.last_floating_focus.take_if(|wid| !hash_set.contains(&wid.pid));
             }
             LayoutEvent::AppClosed(pid) => {
                 self.tree.remove_windows_for_app(pid);
                 self.floating_windows.remove_all_for_pid(pid);
+                self.active_floating_windows.remove_app(pid);
                 self.floating_restore_frames.retain(|wid, _| wid.pid != pid);
+                self.focused_window.take_if(|wid| wid.pid == pid);
+                self.last_floating_focus.take_if(|wid| wid.pid == pid);
             }
             LayoutEvent::WindowAdded(space, wid, info) => {
                 self.debug_tree(space);
@@ -722,7 +729,10 @@ impl LayoutManager {
                 self.cancel_interactive_state_for(wid);
                 self.tree.remove_window(wid);
                 self.floating_windows.remove(&wid);
+                self.active_floating_windows.remove_window(wid);
                 self.floating_restore_frames.remove(&wid);
+                self.focused_window.take_if(|focused| *focused == wid);
+                self.last_floating_focus.take_if(|last| *last == wid);
             }
             LayoutEvent::WindowFrameChanged { wid, frame } => {
                 if self.floating_windows.contains(&wid) {
@@ -1029,14 +1039,18 @@ impl LayoutManager {
                     focus_window,
                 };
             } else {
+                let last_floating = self
+                    .last_floating_focus
+                    .filter(|&wid| self.active_floating_windows.contains(space, wid));
                 let mut raise_windows: Vec<_> = self
                     .active_floating_windows
                     .in_space(space)
-                    .filter(|&wid| Some(wid) != self.last_floating_focus)
+                    .filter(|&wid| Some(wid) != last_floating)
                     .collect();
                 // We need to focus some window to transition into floating
-                // mode. If there is no last floating window, pick one.
-                let focus_window = self.last_floating_focus.or_else(|| raise_windows.pop());
+                // mode. If there is no last floating window on this space, pick
+                // one.
+                let focus_window = last_floating.or_else(|| raise_windows.pop());
                 return EventResponse {
                     frame_overrides: vec![],
                     raise_windows,
@@ -1341,6 +1355,33 @@ impl ActiveFloatingWindows {
             && let Some(wids) = by_pid.get_mut(&wid.pid)
         {
             wids.remove(&wid);
+        }
+    }
+
+    fn contains(&self, space: SpaceId, wid: WindowId) -> bool {
+        self.by_space
+            .get(&space)
+            .and_then(|by_pid| by_pid.get(&wid.pid))
+            .is_some_and(|wids| wids.contains(&wid))
+    }
+
+    fn remove_window(&mut self, wid: WindowId) {
+        for by_pid in self.by_space.values_mut() {
+            if let Some(wids) = by_pid.get_mut(&wid.pid) {
+                wids.remove(&wid);
+            }
+        }
+    }
+
+    fn remove_app(&mut self, pid: pid_t) {
+        for by_pid in self.by_space.values_mut() {
+            by_pid.remove(&pid);
+        }
+    }
+
+    fn retain_apps(&mut self, mut keep: impl FnMut(pid_t) -> bool) {
+        for by_pid in self.by_space.values_mut() {
+            by_pid.retain(|&pid, _| keep(pid));
         }
     }
 
@@ -3800,5 +3841,108 @@ mod tests {
             ]
         );
         assert_eq!(response.focus_window, Some(WindowId::new(1, 2)));
+    }
+
+    #[test]
+    fn toggle_focus_floating_clears_stale_floating_state_on_close() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let screen = rect(0, 0, 120, 120);
+        let a = WindowId::new(1, 1);
+        let b = WindowId::new(2, 1);
+        let c = WindowId::new(3, 1);
+        let tiled = WindowId::new(4, 1);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 1)));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 2, make_windows(2, 1)));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 3, make_windows(3, 1)));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, 4, make_windows(4, 1)));
+
+        for wid in [b, c, a] {
+            _ = mgr.handle_event(WindowFocused(vec![space], wid, false));
+            _ = mgr.handle_command(
+                Some(space),
+                None,
+                &[],
+                ToggleWindowFloating(Default::default()),
+            );
+        }
+        assert_eq!(mgr.last_floating_focus, Some(a));
+        assert_eq!(mgr.floating_windows_in_space(space), BTreeSet::from([a, b, c]));
+
+        // Closing the last focused floating window clears it from active and
+        // last_floating_focus, so toggling to floating picks a remaining one.
+        _ = mgr.handle_event(WindowRemoved(a));
+        assert_eq!(mgr.focused_window, None);
+        assert_eq!(mgr.last_floating_focus, None);
+        assert_eq!(mgr.floating_windows_in_space(space), BTreeSet::from([b, c]));
+
+        // Focus b, then close app 2 via AppClosed.
+        _ = mgr.handle_event(WindowFocused(vec![space], b, false));
+        assert_eq!(mgr.last_floating_focus, Some(b));
+        _ = mgr.handle_event(AppClosed(2));
+        assert_eq!(mgr.focused_window, None);
+        assert_eq!(mgr.last_floating_focus, None);
+        assert_eq!(mgr.floating_windows_in_space(space), BTreeSet::from([c]));
+
+        // Toggling from tiled to floating now focuses c directly.
+        _ = mgr.handle_event(WindowFocused(vec![space], tiled, false));
+        let response = mgr.handle_command(Some(space), None, &[space], ToggleFocusFloating);
+        assert!(response.raise_windows.is_empty());
+        assert_eq!(response.focus_window, Some(c));
+
+        // Focus c, then drop app 3 via AppsRunningUpdated.
+        _ = mgr.handle_event(WindowFocused(vec![space], c, false));
+        _ = mgr.handle_event(AppsRunningUpdated(HashSet::from_iter([4])));
+        assert_eq!(mgr.focused_window, None);
+        assert_eq!(mgr.last_floating_focus, None);
+        assert!(mgr.floating_windows_in_space(space).is_empty());
+        assert!(!mgr.floating_windows.contains(&c));
+    }
+
+    #[test]
+    fn toggle_focus_floating_ignores_last_floating_focus_on_other_space() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+
+        let mut mgr = LayoutManager::new_for_test();
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        let screen = rect(0, 0, 120, 120);
+        let f1 = WindowId::new(1, 1);
+        let t2 = WindowId::new(2, 1);
+        let f2 = WindowId::new(2, 2);
+
+        _ = mgr.handle_event(SpaceExposed(space1, screen.size));
+        _ = mgr.handle_event(SpaceExposed(space2, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space1, 1, make_windows(1, 1)));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space2, 2, make_windows(2, 2)));
+
+        // Float f1 on space1 so last_floating_focus points to f1.
+        _ = mgr.handle_event(WindowFocused(vec![space1], f1, false));
+        _ = mgr.handle_command(Some(space1), None, &[], ToggleWindowFloating(Default::default()));
+        assert_eq!(mgr.last_floating_focus, Some(f1));
+
+        // On space2 with no floating windows, ToggleFocusFloating is a no-op.
+        _ = mgr.handle_event(WindowFocused(vec![space2], t2, false));
+        let response = mgr.handle_command(Some(space2), None, &[space2], ToggleFocusFloating);
+        assert!(response.raise_windows.is_empty());
+        assert_eq!(response.focus_window, None);
+
+        // Float f2 on space2, then re-focus f1 on space1 so last_floating_focus
+        // is again on space1.
+        _ = mgr.handle_event(WindowFocused(vec![space2], f2, false));
+        _ = mgr.handle_command(Some(space2), None, &[], ToggleWindowFloating(Default::default()));
+        _ = mgr.handle_event(WindowFocused(vec![space1], f1, false));
+        _ = mgr.handle_event(WindowFocused(vec![space2], t2, false));
+
+        // On space2, ToggleFocusFloating must focus f2 rather than f1.
+        let response = mgr.handle_command(Some(space2), None, &[space2], ToggleFocusFloating);
+        assert!(response.raise_windows.is_empty());
+        assert_eq!(response.focus_window, Some(f2));
     }
 }
