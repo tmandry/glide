@@ -83,6 +83,8 @@ impl MainWindowTracker {
             | Event::WindowsDiscovered { .. }
             | Event::WindowCreated(..)
             | Event::WindowBecameVisible(..)
+            | Event::WindowMinimized(..)
+            | Event::WindowRestored(..)
             | Event::WindowDestroyed(..)
             | Event::WindowTitleChanged(..)
             | Event::WindowFrameChanged(..)

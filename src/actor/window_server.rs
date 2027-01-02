@@ -76,8 +76,10 @@ pub enum Event {
     WindowCreated(WindowId, WindowInfo, MouseState),
     /// The main window of an application changed.
     ApplicationMainWindowChanged(pid_t, Option<WindowId>, Quiet),
-    /// A window was minimized or unminimized.
-    WindowVisibilityChanged(WindowId),
+    /// A window was minimized to the Dock.
+    WindowMinimized(WindowId),
+    /// A minimized window was restored from the Dock.
+    WindowRestored(WindowId),
     ApplicationLaunched {
         pid: pid_t,
         handle: AppThreadHandle,
@@ -163,8 +165,13 @@ impl WindowServer {
                     pid, wid, quiet,
                 ));
             }
-            Event::WindowVisibilityChanged(window_id) => {
+            Event::WindowMinimized(window_id) => {
                 self.send_windows_on_screen_if_changed(Some(window_id.pid));
+                self.send_reactor_event(reactor::Event::WindowMinimized(window_id));
+            }
+            Event::WindowRestored(window_id) => {
+                self.send_windows_on_screen_if_changed(Some(window_id.pid));
+                self.send_reactor_event(reactor::Event::WindowRestored(window_id));
             }
             Event::ApplicationLaunched {
                 pid,
@@ -596,7 +603,7 @@ mod tests {
         ]);
 
         let mut h = TestHarness::new();
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowMinimized(WindowId::new(1, 1)));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         let updates = find_windows_on_screen_updated(&reactor_events);
@@ -612,13 +619,13 @@ mod tests {
 
         let mut h = TestHarness::new();
         // First call: visible_window_ids goes from [] to [1] – changed.
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowMinimized(WindowId::new(1, 1)));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 1);
 
         // Second call: visible_window_ids is still [1] – no change.
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowMinimized(WindowId::new(1, 1)));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         assert_eq!(find_windows_on_screen_updated(&reactor_events).len(), 0);
@@ -629,12 +636,12 @@ mod tests {
         set_mock_windows(vec![make_window(1, LAYER_NORMAL)]);
 
         let mut h = TestHarness::new();
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowMinimized(WindowId::new(1, 1)));
         h.drain_sm();
 
         // Change the mock.
         set_mock_windows(vec![make_window(1, LAYER_NORMAL), make_window(2, LAYER_NORMAL)]);
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowRestored(WindowId::new(1, 1)));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         let updates = find_windows_on_screen_updated(&reactor_events);
@@ -706,7 +713,7 @@ mod tests {
     fn layer_change_refreshes_on_main_window_change_and_activation() {
         let mut h = TestHarness::new();
         set_mock_windows(vec![make_window(1, -1)]);
-        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.on_event(Event::WindowMinimized(WindowId::new(1, 1)));
         h.drain_sm();
 
         // Layer -1 -> 0 is detected on ApplicationMainWindowChanged.
