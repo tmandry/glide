@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::Event;
-use crate::actor::app::{Cause, Quiet};
+use crate::actor::app::Cause;
 use crate::collections::HashMap;
 use crate::sys::app::pid_t;
 use crate::sys::window_server::WindowId;
@@ -16,23 +16,21 @@ pub(crate) struct MainWindowTracker {
 
 struct AppState {
     is_frontmost: bool,
-    frontmost_is_quiet: Quiet,
     frontmost_cause: Cause,
     main_window: Option<WindowId>,
 }
 
 impl MainWindowTracker {
     /// Return the focused window and its [`Cause`] if a `WindowFocused` layout
-    /// event should be emitted.
+    /// event should be evaluated.
     #[must_use]
     pub fn handle_event(&mut self, event: &Event) -> Option<(WindowId, Cause)> {
         // There are two kinds of edges that can transition from one main window
         // state to another: an app main window change and a frontmost app
-        // change. Either carries a quiet label and a cause; global frontmost
-        // changes carry neither, so they inherit the app's most recent ones. If
-        // the main window changes on a non-quiet edge we produce a layout
-        // event.
-        let (event_pid, quiet_edge, cause) = match event {
+        // change. App events carry a `Cause`; global frontmost changes carry
+        // none, so they inherit the app's most recent `frontmost_cause`. The
+        // reactor decides which `Cause::Raise` reports update the layout.
+        let (event_pid, cause) = match event {
             &Event::ApplicationLaunched {
                 pid, is_frontmost, main_window, ..
             } => {
@@ -40,23 +38,21 @@ impl MainWindowTracker {
                     pid,
                     AppState {
                         is_frontmost,
-                        frontmost_is_quiet: Quiet::No,
                         frontmost_cause: Cause::Other,
                         main_window,
                     },
                 );
-                (pid, Quiet::No, Cause::Other)
+                (pid, Cause::Other)
             }
             &Event::ApplicationThreadTerminated(pid) => {
                 self.apps.remove(&pid);
                 return None;
             }
-            &Event::ApplicationActivated(pid, quiet, cause) => {
+            &Event::ApplicationActivated(pid, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.is_frontmost = true;
-                app.frontmost_is_quiet = quiet;
                 app.frontmost_cause = cause;
-                (pid, quiet, cause)
+                (pid, cause)
             }
             &Event::ApplicationDeactivated(pid) => {
                 let app = self.apps.get_mut(&pid)?;
@@ -68,7 +64,7 @@ impl MainWindowTracker {
                 // this and the ApplicationActivated event.
                 self.global_frontmost = Some(pid);
                 let Some(app) = self.apps.get(&pid) else { return None };
-                (pid, app.frontmost_is_quiet, app.frontmost_cause)
+                (pid, app.frontmost_cause)
             }
             &Event::ApplicationGloballyDeactivated(pid) => {
                 if self.global_frontmost == Some(pid) {
@@ -82,7 +78,7 @@ impl MainWindowTracker {
                 }
                 return None;
             }
-            &Event::ApplicationMainWindowChanged(pid, wid, quiet, cause) => {
+            &Event::ApplicationMainWindowChanged(pid, wid, cause) => {
                 let app = self.apps.get_mut(&pid)?;
                 app.main_window = wid;
                 // A later raise or user action can change the main window
@@ -94,10 +90,9 @@ impl MainWindowTracker {
                     _ => false,
                 };
                 if app.is_frontmost && later {
-                    app.frontmost_is_quiet = quiet;
                     app.frontmost_cause = cause;
                 }
-                (pid, quiet, cause)
+                (pid, cause)
             }
             Event::ApplicationTerminated(..)
             | Event::StartupComplete
@@ -127,7 +122,7 @@ impl MainWindowTracker {
             | Event::SpaceStateChanged(_)
             | Event::WindowsOnScreenUpdated { .. } => return None,
         };
-        if Some(event_pid) == self.global_frontmost && quiet_edge == Quiet::No {
+        if Some(event_pid) == self.global_frontmost {
             if let Some(wid) = self.main_window() {
                 return Some((wid, cause));
             }
@@ -171,9 +166,8 @@ mod tests {
     use test_log::test;
 
     use super::super::testing::{Apps, make_windows};
-    use super::super::{
-        Cause, Event, ExposeActive, LayoutManager, Quiet, Reactor, SpaceId, WindowId,
-    };
+    use super::super::{Cause, Event, ExposeActive, LayoutManager, Reactor, SpaceId, WindowId};
+    use crate::actor::raise::SequenceId;
     use crate::sys::screen::CoordinateConverter;
     use crate::sys::window_server::{WindowServerInfo, WindowsOnScreen};
 
@@ -194,21 +188,20 @@ mod tests {
             visible_windows: vec![],
         };
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(1, Quiet::Yes, Cause::Raise(1)));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::No,
-            Cause::Raise(2),
+            Cause::Raise(SequenceId::new(2)),
         ));
         assert_eq!(
             tracker.handle_event(&ApplicationGloballyActivated(1)),
-            Some((a2, Cause::Raise(2)))
+            Some((a2, Cause::Raise(SequenceId::new(2))))
         );
     }
 
     #[test]
-    fn a_global_activation_inherits_quiet_from_a_later_raise_but_not_over_a_user_activation() {
+    fn a_global_activation_inherits_a_later_raise_cause_but_not_over_a_user_activation() {
         use Event::*;
         let launched = |pid, main_window| ApplicationLaunched {
             pid,
@@ -225,27 +218,51 @@ mod tests {
 
         let mut tracker = super::MainWindowTracker::default();
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(1, Quiet::No, Cause::Raise(1)));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::Yes,
-            Cause::Raise(2),
+            Cause::Raise(SequenceId::new(2)),
         ));
-        assert_eq!(tracker.handle_event(&ApplicationGloballyActivated(1)), None);
+        assert_eq!(
+            tracker.handle_event(&ApplicationGloballyActivated(1)),
+            Some((a2, Cause::Raise(SequenceId::new(2))))
+        );
 
         let mut tracker = super::MainWindowTracker::default();
         let _ = tracker.handle_event(&launched(1, Some(a1)));
-        let _ = tracker.handle_event(&ApplicationActivated(1, Quiet::No, Cause::Other));
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Other));
         let _ = tracker.handle_event(&ApplicationMainWindowChanged(
             1,
             Some(a2),
-            Quiet::Yes,
-            Cause::Raise(2),
+            Cause::Raise(SequenceId::new(2)),
         ));
         assert_eq!(
             tracker.handle_event(&ApplicationGloballyActivated(1)),
             Some((a2, Cause::Other))
+        );
+    }
+
+    #[test]
+    fn global_deactivation_resets_frontmost_cause_to_other() {
+        use Event::*;
+        let a1 = WindowId::new(1, 1);
+        let mut tracker = super::MainWindowTracker::default();
+        let _ = tracker.handle_event(&ApplicationLaunched {
+            pid: 1,
+            info: Default::default(),
+            handle: crate::actor::app::AppThreadHandle::new_for_test(
+                tokio::sync::mpsc::unbounded_channel().0,
+            ),
+            is_frontmost: false,
+            main_window: Some(a1),
+            visible_windows: vec![],
+        });
+        let _ = tracker.handle_event(&ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
+        assert_eq!(tracker.handle_event(&ApplicationGloballyDeactivated(1)), None);
+        assert_eq!(
+            tracker.handle_event(&ApplicationGloballyActivated(1)),
+            Some((a1, Cause::Other))
         );
     }
 
@@ -278,13 +295,12 @@ mod tests {
 
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
-        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(2, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(2));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
@@ -292,7 +308,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
@@ -315,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn it_does_not_update_layout_for_quiet_raises() {
+    fn it_ignores_raise_reports_without_a_matching_focus_raise() {
         use Event::*;
         let mut apps = Apps::new();
         let mut reactor = Reactor::new_for_test(LayoutManager::new_for_test());
@@ -343,30 +358,28 @@ mod tests {
         reactor.handle_event(ApplicationGloballyDeactivated(1));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationGloballyActivated(2));
-        reactor.handle_event(ApplicationActivated(2, Quiet::Yes, Cause::Raise(1)));
+        reactor.handle_event(ApplicationActivated(2, Cause::Raise(SequenceId::new(1))));
         assert_eq!(None, reactor.main_window());
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 2)),
-            Quiet::Yes,
-            Cause::Raise(1),
+            Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(Some(WindowId::new(2, 2)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
 
-        reactor.handle_event(ApplicationActivated(2, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(2, Cause::Other));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
         reactor.handle_event(ApplicationMainWindowChanged(
             2,
             Some(WindowId::new(2, 1)),
-            Quiet::Yes,
-            Cause::Raise(1),
+            Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(Some(WindowId::new(2, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
 
-        reactor.handle_event(ApplicationActivated(1, Quiet::Yes, Cause::Raise(1)));
+        reactor.handle_event(ApplicationActivated(1, Cause::Raise(SequenceId::new(1))));
         reactor.handle_event(ApplicationGloballyActivated(1));
         assert_eq!(Some(WindowId::new(1, 1)), reactor.main_window());
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(2, 2)));
@@ -374,7 +387,6 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(Some(WindowId::new(1, 2)), reactor.main_window());
@@ -418,35 +430,33 @@ mod tests {
             panic!("expected focus request for space");
         };
 
-        // A quiet raise failing says nothing about where the focus is.
-        reactor.handle_event(RaiseRequestFailed {
-            windows: vec![WindowId::new(1, 2)],
-            sequence_id,
-            quiet: Quiet::Yes,
-        });
-        assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
-
         // Failures for a different window or an earlier sequence id leave the
-        // selection unchanged.
+        // selection and latest focus raise unchanged.
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 3)],
             sequence_id,
-            quiet: Quiet::No,
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+        assert_eq!(
+            reactor.latest_focus_raise,
+            Some((WindowId::new(1, 2), sequence_id))
+        );
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 2)],
-            sequence_id: sequence_id - 1,
-            quiet: Quiet::No,
+            sequence_id: SequenceId::new(sequence_id.as_u64() - 1),
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
+        assert_eq!(
+            reactor.latest_focus_raise,
+            Some((WindowId::new(1, 2), sequence_id))
+        );
 
         reactor.handle_event(RaiseRequestFailed {
             windows: vec![WindowId::new(1, 2)],
             sequence_id,
-            quiet: Quiet::No,
         });
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 1)));
+        assert_eq!(reactor.latest_focus_raise, None);
     }
 
     #[test]
@@ -486,8 +496,7 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
-            Cause::Raise(1),
+            Cause::Raise(SequenceId::new(1)),
         ));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 3)));
 
@@ -495,23 +504,24 @@ mod tests {
         reactor.handle_event(ApplicationMainWindowChanged(
             1,
             Some(WindowId::new(1, 2)),
-            Quiet::No,
             Cause::Other,
         ));
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
 
-        // Earlier raises (both of the current target and of the previous
-        // target) arrive after the latest command.
+        // Earlier raises and newer non-focus raises are ignored.
         reactor.handle_event(move_right());
         let move_left = Event::Command(Command::Layout(LayoutCommand::MoveFocus(Direction::Left)));
         reactor.handle_event(move_left);
         assert_eq!(reactor.layout.selected_window(space), Some(WindowId::new(1, 2)));
         let (_, last) = reactor.latest_focus_raise.unwrap();
-        for (idx, sequence_id) in [(2, last - 3), (3, last - 1)] {
+        for (idx, sequence_id) in [
+            (2, SequenceId::new(last.as_u64() - 3)),
+            (3, SequenceId::new(last.as_u64() - 1)),
+            (3, SequenceId::new(last.as_u64() + 1)),
+        ] {
             reactor.handle_event(ApplicationMainWindowChanged(
                 1,
                 Some(WindowId::new(1, idx)),
-                Quiet::No,
                 Cause::Raise(sequence_id),
             ));
         }
@@ -557,7 +567,7 @@ mod tests {
             WindowsOnScreen::new(vec![]),
             ExposeActive(false),
         ));
-        reactor.handle_event(ApplicationActivated(3, Quiet::No, Cause::Other));
+        reactor.handle_event(ApplicationActivated(3, Cause::Other));
         reactor.handle_event(ApplicationGloballyActivated(3));
         reactor.handle_event(WindowsDiscovered {
             pid,

@@ -39,6 +39,7 @@ use tokio::{join, select};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, info, info_span, instrument, trace, warn};
 
+use crate::actor::raise::SequenceId;
 use crate::actor::reactor::{Event, Requested, TransactionId};
 use crate::actor::{window_server, wm_controller};
 use crate::collections::{HashMap, HashSet};
@@ -112,10 +113,9 @@ pub enum Request {
     /// Raise the windows on the screen, in the given order. All windows must be
     /// on the same screen, or they will not be raised correctly.
     ///
-    /// Events attributed to this request will use the provided [`Quiet`]
-    /// parameter for the last window only. Events for other windows will be
-    /// marked `Quiet::Yes` automatically.
-    Raise(Vec<WindowId>, CancellationToken, u64, Quiet),
+    /// Events attributed to this request carry [`Cause::Raise`] with the given
+    /// [`SequenceId`].
+    Raise(Vec<WindowId>, CancellationToken, SequenceId),
 
     /// Answered with [`Event::WindowSettled`] once the requests before it are
     /// handled.
@@ -128,7 +128,7 @@ pub enum Request {
     WindowDestroyed(WindowId),
 }
 
-struct RaiseRequest(Vec<WindowId>, CancellationToken, u64, Quiet);
+struct RaiseRequest(Vec<WindowId>, CancellationToken, SequenceId);
 
 /// How long after starting an activation we still attribute activation and main
 /// window events to it. Activations can silently fail to happen, so we can't
@@ -142,28 +142,11 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(1000);
 /// shows it's needed, or remove it.
 const CANCELLED_ACTIVATION_GRACE: Duration = Duration::from_millis(100);
 
-/// Whether a change of the frontmost app or of an app's main window should
-/// leave the layout selection alone.
-///
-/// The reactor selects the frontmost app's new main window unless the change
-/// is quiet. Each raise request carries a `Quiet` value, and the app actor
-/// gives it to the activation and main window changes it attributes to that
-/// raise. Raising windows to put them in front, such as the windows a group
-/// reveals, is quiet, and raising the window to focus is not. Changes the app
-/// actor doesn't attribute to a raise, such as ones the user makes, are never
-/// quiet.
-#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub enum Quiet {
-    Yes,
-    #[default]
-    No,
-}
-
 /// Attribution for an activation or main-window change: either a Glide raise
 /// sequence id or an external change.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Cause {
-    Raise(u64),
+    Raise(SequenceId),
     #[default]
     Other,
 }
@@ -187,8 +170,7 @@ pub(crate) type RaiseLock = Arc<tokio::sync::Mutex<()>>;
 /// Pending activation request awaiting an activation notification.
 struct PendingActivation {
     deadline: Instant,
-    quiet: Quiet,
-    sequence_id: u64,
+    sequence_id: SequenceId,
     window: Option<WindowId>,
     done: oneshot::Sender<()>,
 }
@@ -392,8 +374,8 @@ impl State {
     // we get to it.
     async fn handle_raises(this: &RefCell<Self>, mut rx: Receiver<(Span, RaiseRequest)>) {
         while let Some((span, raise)) = rx.recv().await {
-            let RaiseRequest(wids, token, sequence_id, quiet) = raise;
-            match Self::handle_raise_request(this, wids.clone(), &token, sequence_id, quiet)
+            let RaiseRequest(wids, token, sequence_id) = raise;
+            match Self::handle_raise_request(this, wids.clone(), &token, sequence_id)
                 .instrument(span)
                 .await
             {
@@ -402,11 +384,8 @@ impl State {
                     // Activation was never requested, so report failure via
                     // `RaiseRequestFailed`.
                     debug!("Raise request cancelled before activating");
-                    this.borrow().send_event(Event::RaiseRequestFailed {
-                        windows: wids,
-                        sequence_id,
-                        quiet,
-                    });
+                    this.borrow()
+                        .send_event(Event::RaiseRequestFailed { windows: wids, sequence_id });
                 }
                 Err(RaiseError::RaiseCancelledAfterActivating) => {
                     // Activation was already requested and may still arrive, so
@@ -420,11 +399,8 @@ impl State {
                     // Windows we didn't get to will never report completion,
                     // and the events the raise would have produced are
                     // suppressed, so tell the reactor the request is over.
-                    this.borrow().send_event(Event::RaiseRequestFailed {
-                        windows: wids,
-                        sequence_id,
-                        quiet,
-                    });
+                    this.borrow()
+                        .send_event(Event::RaiseRequestFailed { windows: wids, sequence_id });
                 }
             }
         }
@@ -736,11 +712,11 @@ impl State {
                     None,
                 ));
             }
-            &mut Request::Raise(ref wids, ref token, sequence_id, quiet) => {
+            &mut Request::Raise(ref wids, ref token, sequence_id) => {
                 self.raises_tx
                     .send((
                         Span::current(),
-                        RaiseRequest(wids.clone(), token.clone(), sequence_id, quiet),
+                        RaiseRequest(wids.clone(), token.clone(), sequence_id),
                     ))
                     .unwrap();
             }
@@ -853,8 +829,7 @@ impl State {
         this_ref: &RefCell<Self>,
         wids: Vec<WindowId>,
         token: &CancellationToken,
-        sequence_id: u64,
-        quiet: Quiet,
+        sequence_id: SequenceId,
     ) -> Result<(), RaiseError> {
         // This request could be handled out of order with respect to
         // later requests sent to other apps by the reactor. To avoid
@@ -906,14 +881,14 @@ impl State {
         // window server is the source of truth. If the app thinks it is frontmost
         // but it isn't, we won't wait for the activation event triggered by
         // make_key_window as we should, which would arrive after a deactivation
-        // event the app hasn't seen yet. The activation event won't be marked
-        // as quiet when it's sent to the reactor, and our raise action below
-        // might be ineffective if it happens before the activation takes
+        // event the app hasn't seen yet. The activation event will carry
+        // `Cause::Other` when it's sent to the reactor, and our raise action
+        // below might be ineffective if it happens before the activation takes
         // effect.
         //
         // If the app thinks it isn't frontmost but it is, it will get a
-        // notification soon and we'll match out against it, incorrectly marking
-        // it as quiet. Otherwise nothing bad happens.
+        // notification soon and we'll match out against it, attributing it to
+        // this raise. Otherwise nothing bad happens.
         let is_frontmost: bool = trace("is_frontmost", &this.app, || this.app.frontmost())?.value();
         // Check for cancellation before activating so a cancelled raise
         // releases `raise_lock` sooner.
@@ -938,17 +913,13 @@ impl State {
         }
 
         // We should be getting an activation event from make_key_window. Record
-        // the activation so we can match against its notification and correctly
-        // mark it as quiet, and wait for it so we know the raise action below
-        // will be effective.
+        // the activation so we can attribute its notification to this raise,
+        // and wait for it so we know the raise action below will be effective.
         //
         // Workaround: Don't expect activation events for non-standard windows
         // or we may time out waiting for them.
         if !is_frontmost && make_key_result.is_ok() && is_standard {
-            // `quiet` only applies if the first window is also the last.
-            // Windows before the last are always quiet.
-            let quiet_first = if wids.len() == 1 { quiet } else { Quiet::Yes };
-            Self::wait_for_activation(this, quiet_first, sequence_id, first, &token).await?;
+            Self::wait_for_activation(this, sequence_id, first, &token).await?;
             this = this_ref.borrow_mut();
         } else {
             // Don't expect an activation event; send the raise completion right
@@ -973,21 +944,16 @@ impl State {
             this.send_event(Event::RaiseCompleted { window_id: wid, sequence_id });
 
             let is_last = i + 1 == wids.len();
-            let quiet_window = if is_last {
+            if is_last {
                 // At this point we should be able to unlock the mutex and let
                 // another app go. Other apps won't interfere with reading our
                 // main window below, and if another raise request is queued for
                 // this app, it won't be processed until we return.
                 mutex_guard.take();
-                quiet
-            } else {
-                // `quiet` only applies to the last window. The ones below it
-                // should always be quiet.
-                Quiet::Yes
-            };
+            }
 
             // Observe the main window change and send the event if applicable.
-            let main_window = this.on_main_window_changed(Some((wid, quiet_window, sequence_id)));
+            let main_window = this.on_main_window_changed(Some((wid, sequence_id)));
             if main_window != Some(wid) {
                 let desired = this.window(wid).map(|w| &w.elem).ok();
                 if let Some(id) = main_window
@@ -1011,18 +977,17 @@ impl State {
         Ok(())
     }
 
-    /// Take the expected main window, `Quiet` flag, and sequence id from an
-    /// in-flight raise.
+    /// Take the expected main window and sequence id from an in-flight raise.
     ///
     /// Only applies to one main window change. A cancelled raise can leave this
     /// set with no activation event coming to consume it, and the user may
     /// focus the same window before it ages out.
-    fn take_pending_window_change(&mut self) -> Option<(WindowId, Quiet, u64)> {
+    fn take_pending_window_change(&mut self) -> Option<(WindowId, SequenceId)> {
         let pending = self.last_activated.as_mut()?;
         if ax::now() >= pending.deadline {
             return None;
         }
-        Some((pending.window.take()?, pending.quiet, pending.sequence_id))
+        Some((pending.window.take()?, pending.sequence_id))
     }
 
     /// Shortens the window in which an activation is attributed to a raise that
@@ -1030,7 +995,7 @@ impl State {
     ///
     /// The activation we asked for is already on its way, so it arrives well
     /// within the grace period. If it never arrives, the app can still be
-    /// activated by the user, and that activation is not ours to quiet.
+    /// activated by the user, and that activation must carry `Cause::Other`.
     fn expire_pending_activation(&mut self) {
         let Some(pending) = self.last_activated.as_mut() else {
             return;
@@ -1039,10 +1004,10 @@ impl State {
     }
 
     /// Read the main window and report it if it changed. Attribute a match
-    /// with `raised` to that raise sequence and `Quiet` flag.
+    /// with `raised` to that raise sequence.
     fn on_main_window_changed(
         &mut self,
-        raised: Option<(WindowId, Quiet, u64)>,
+        raised: Option<(WindowId, SequenceId)>,
     ) -> Option<WindowId> {
         // Always read back the main window instead of getting it from an event,
         // in case the event is stale. This is necessary because we sometimes
@@ -1073,20 +1038,19 @@ impl State {
                 wid
             }
         };
-        // Suppress redundant events. This is so we don't repeat an event that
-        // was manufactured as a quiet event before.
+        // Suppress redundant events so we don't repeat a main-window change
+        // that was already reported during the raise.
         if self.main_window == Some(wid) {
             return Some(wid);
         }
         self.main_window = Some(wid);
-        let (quiet, cause) = match raised {
-            Some((id, quiet, sequence_id)) if id == wid => (quiet, Cause::Raise(sequence_id)),
-            _ => (Quiet::No, Cause::Other),
+        let cause = match raised {
+            Some((id, sequence_id)) if id == wid => Cause::Raise(sequence_id),
+            _ => Cause::Other,
         };
         self.send_ws_request(window_server::Event::ApplicationMainWindowChanged(
             self.pid,
             Some(wid),
-            quiet,
             cause,
         ));
         Some(wid)
@@ -1108,34 +1072,31 @@ impl State {
         let event = if !is_frontmost {
             Event::ApplicationDeactivated(self.pid)
         } else {
-            // Suppress events from our own activation by attempting to match up
-            // the event with `self.last_activated`.
+            // Attribute our own activation by matching against `self.last_activated`.
             //
             // It's important to do this even if the event is getting
             // "collapsed" anyway. If the raise action sets self.last_activated
             // it's because it observed the app not being frontmost, and even if
             // we haven't, we need to tell it that the app is activated again.
-            let (quiet_activation, raised, cause) = match self.last_activated.take() {
+            let (raised, cause) = match self.last_activated.take() {
                 // Since it is possible for an activation to not happen for some
                 // reason, we are stuck with using a timeout so we don't
-                // suppress real events in the future.
+                // attribute later user events to our raise.
                 //
                 // A cancelled raise only shortens the deadline. If
                 // last_activated was set, it's because we initiated an
-                // activation event, so we still want to mark it as quiet if
-                // applicable.
+                // activation event, so we still attribute it to that raise.
                 Some(pending) if ax::now() < pending.deadline => {
                     // Initiated by us.
                     trace!("by us");
                     _ = pending.done.send(());
-                    let raised =
-                        pending.window.map(|wid| (wid, pending.quiet, pending.sequence_id));
-                    (pending.quiet, raised, Cause::Raise(pending.sequence_id))
+                    let raised = pending.window.map(|wid| (wid, pending.sequence_id));
+                    (raised, Cause::Raise(pending.sequence_id))
                 }
                 _ => {
                     // Initiated by the user or system.
                     trace!("by user");
-                    (Quiet::No, None, Cause::Other)
+                    (None, Cause::Other)
                 }
             };
 
@@ -1144,7 +1105,7 @@ impl State {
             // notification if it changed.
             self.on_main_window_changed(raised);
 
-            Event::ApplicationActivated(self.pid, quiet_activation, cause)
+            Event::ApplicationActivated(self.pid, cause)
         };
 
         if old_frontmost != is_frontmost {
@@ -1155,15 +1116,13 @@ impl State {
 
     async fn wait_for_activation(
         mut this: RefMut<'_, Self>,
-        quiet_activation: Quiet,
-        sequence_id: u64,
+        sequence_id: SequenceId,
         window: WindowId,
         token: &CancellationToken,
     ) -> Result<(), RaiseError> {
         let (tx, rx) = oneshot::channel();
         this.last_activated = Some(PendingActivation {
             deadline: ax::now() + ACTIVATION_TIMEOUT,
-            quiet: quiet_activation,
             sequence_id,
             window: Some(window),
             done: tx,
