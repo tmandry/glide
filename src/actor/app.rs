@@ -39,6 +39,7 @@ use tokio::{join, select};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, info, info_span, instrument, trace, warn};
 
+use crate::actor::raise::SequenceId;
 use crate::actor::reactor::{Event, Requested, TransactionId};
 use crate::actor::{window_server, wm_controller};
 use crate::collections::{HashMap, HashSet};
@@ -115,7 +116,7 @@ pub enum Request {
     /// Events attributed to this request will use the provided [`Quiet`]
     /// parameter for the last window only. Events for other windows will be
     /// marked `Quiet::Yes` automatically.
-    Raise(Vec<WindowId>, CancellationToken, u64, Quiet),
+    Raise(Vec<WindowId>, CancellationToken, SequenceId, Quiet),
 
     /// Answered with [`Event::WindowSettled`] once the requests before it are
     /// handled.
@@ -128,7 +129,7 @@ pub enum Request {
     WindowDestroyed(WindowId),
 }
 
-struct RaiseRequest(Vec<WindowId>, CancellationToken, u64, Quiet);
+struct RaiseRequest(Vec<WindowId>, CancellationToken, SequenceId, Quiet);
 
 /// How long after starting an activation we still attribute activation and main
 /// window events to it. Activations can silently fail to happen, so we can't
@@ -163,7 +164,7 @@ pub enum Quiet {
 /// sequence id or an external change.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Cause {
-    Raise(u64),
+    Raise(SequenceId),
     #[default]
     Other,
 }
@@ -188,7 +189,7 @@ pub(crate) type RaiseLock = Arc<tokio::sync::Mutex<()>>;
 struct PendingActivation {
     deadline: Instant,
     quiet: Quiet,
-    sequence_id: u64,
+    sequence_id: SequenceId,
     window: Option<WindowId>,
     done: oneshot::Sender<()>,
 }
@@ -853,7 +854,7 @@ impl State {
         this_ref: &RefCell<Self>,
         wids: Vec<WindowId>,
         token: &CancellationToken,
-        sequence_id: u64,
+        sequence_id: SequenceId,
         quiet: Quiet,
     ) -> Result<(), RaiseError> {
         // This request could be handled out of order with respect to
@@ -1017,7 +1018,7 @@ impl State {
     /// Only applies to one main window change. A cancelled raise can leave this
     /// set with no activation event coming to consume it, and the user may
     /// focus the same window before it ages out.
-    fn take_pending_window_change(&mut self) -> Option<(WindowId, Quiet, u64)> {
+    fn take_pending_window_change(&mut self) -> Option<(WindowId, Quiet, SequenceId)> {
         let pending = self.last_activated.as_mut()?;
         if ax::now() >= pending.deadline {
             return None;
@@ -1042,7 +1043,7 @@ impl State {
     /// with `raised` to that raise sequence and `Quiet` flag.
     fn on_main_window_changed(
         &mut self,
-        raised: Option<(WindowId, Quiet, u64)>,
+        raised: Option<(WindowId, Quiet, SequenceId)>,
     ) -> Option<WindowId> {
         // Always read back the main window instead of getting it from an event,
         // in case the event is stale. This is necessary because we sometimes
@@ -1156,7 +1157,7 @@ impl State {
     async fn wait_for_activation(
         mut this: RefMut<'_, Self>,
         quiet_activation: Quiet,
-        sequence_id: u64,
+        sequence_id: SequenceId,
         window: WindowId,
         token: &CancellationToken,
     ) -> Result<(), RaiseError> {

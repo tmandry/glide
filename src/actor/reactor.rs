@@ -36,7 +36,7 @@ use tracing::{Span, debug, error, info, instrument, trace, warn};
 use super::mouse;
 use crate::actor::app::{AppInfo, AppThreadHandle, Cause, Quiet, Request, WindowInfo};
 use crate::actor::layout::{self, LayoutCommand, LayoutEvent, LayoutManager, LayoutWindowInfo};
-use crate::actor::raise::{self, RaiseManager, RaiseRequest};
+use crate::actor::raise::{self, RaiseManager, RaiseRequest, SequenceId};
 use crate::actor::space_manager::{SpaceManager, SpaceState};
 use crate::actor::{group_bars, space_manager, status, window_server, wm_controller};
 use crate::collections::{HashMap, HashSet};
@@ -204,7 +204,7 @@ pub enum Event {
     /// all raise requests in a sequence have finished.
     RaiseCompleted {
         window_id: WindowId,
-        sequence_id: u64,
+        sequence_id: SequenceId,
     },
 
     /// A raise request failed. None of its windows will be raised.
@@ -214,14 +214,14 @@ pub enum Event {
     /// main window that is actually focused.
     RaiseRequestFailed {
         windows: Vec<WindowId>,
-        sequence_id: u64,
+        sequence_id: SequenceId,
         quiet: Quiet,
     },
 
     /// A raise sequence timed out. Used by the raise manager to clean up
     /// pending raises that took too long.
     RaiseTimeout {
-        sequence_id: u64,
+        sequence_id: SequenceId,
     },
 
     LeftMouseDown(
@@ -285,12 +285,12 @@ pub struct Reactor {
     main_window_tracker: MainWindowTracker,
     /// Last focused window per space, paired with the raise sequence id when a
     /// layout focus request caused it.
-    last_focused_per_space: HashMap<SpaceId, (WindowId, Option<u64>)>,
+    last_focused_per_space: HashMap<SpaceId, (WindowId, Option<SequenceId>)>,
     /// Target window and sequence id of the latest focus raise sent to the
     /// raise manager. Earlier raises are ignored until it fails or its window
     /// or app disappears.
-    latest_focus_raise: Option<(WindowId, u64)>,
-    next_raise_sequence: u64,
+    latest_focus_raise: Option<(WindowId, SequenceId)>,
+    next_raise_sequence: SequenceId,
     in_drag: bool,
     expose_active: bool,
     /// The window the user is currently resizing with the mouse, if any.
@@ -488,7 +488,7 @@ impl Reactor {
             main_window_tracker: MainWindowTracker::default(),
             last_focused_per_space: HashMap::default(),
             latest_focus_raise: None,
-            next_raise_sequence: 1,
+            next_raise_sequence: SequenceId::default(),
             in_drag: false,
             expose_active: false,
             resizing_window: None,
@@ -1491,8 +1491,7 @@ impl Reactor {
         if let Some(wid) = focus_window {
             self.requested_focus = Some(wid);
         }
-        let sequence_id = self.next_raise_sequence;
-        self.next_raise_sequence += 1;
+        let sequence_id = self.next_raise_sequence.next();
         if let Some(wid) = focus_window {
             self.latest_focus_raise = Some((wid, sequence_id));
         }
