@@ -35,7 +35,7 @@ use crate::config::Config;
 use crate::sys::app::{AppInfo, pid_t};
 use crate::sys::ax::fake;
 use crate::sys::screen::{CoordinateConverter, ScreenId, SpaceId};
-use crate::sys::window_server::{WindowId, WindowsOnScreen};
+use crate::sys::window_server::{WindowId, WindowServerId, WindowsOnScreen};
 
 /// One of Glide's actors. Each handles its messages on its own event loop.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,6 +44,7 @@ pub enum Actor {
     RaiseManager,
     SpaceManager,
     WindowServer,
+    SkylightWatcher,
     App(pid_t),
     WmController,
     Dock,
@@ -55,6 +56,7 @@ pub enum Message {
     SpaceManager(space_manager::Event),
     WindowServer(window_server::Event),
     WmController(WmEvent),
+    Skylight(window_server::SkylightRequest),
     /// To the actor observing whatever sent the notification.
     Notification(Notification),
     /// To an app actor: start up. Apps that were running when Glide started
@@ -104,13 +106,10 @@ pub struct Glide {
     ws_rx: window_server::Receiver,
     wm_tx: wm_controller::Sender,
     wm_rx: UnboundedReceiver<(Span, WmEvent)>,
+    skylight_rx: window_server::SkylightReceiver,
+    skylight_windows: BTreeMap<WindowServerId, WindowId>,
     /// Receivers nothing reads, kept so that sends to them succeed.
-    _unread: (
-        status::Receiver,
-        group_bars::Receiver,
-        mouse::Receiver,
-        window_server::SkylightReceiver,
-    ),
+    _unread: (status::Receiver, group_bars::Receiver, mouse::Receiver),
 
     apps: BTreeMap<pid_t, AppActor>,
     /// The apps the WmController has started an actor for.
@@ -176,7 +175,9 @@ impl Glide {
             ws_rx,
             wm_tx,
             wm_rx,
-            _unread: (status_rx, group_bars_rx, mouse_rx, skylight_rx),
+            skylight_rx,
+            skylight_windows: BTreeMap::new(),
+            _unread: (status_rx, group_bars_rx, mouse_rx),
             apps: BTreeMap::new(),
             known_apps: BTreeSet::new(),
             startup_rx: None,
@@ -225,6 +226,9 @@ impl Glide {
         }
         while let Ok((_, event)) = self.wm_rx.try_recv() {
             sent.push((Actor::WmController, Message::WmController(event)));
+        }
+        while let Ok((_, request)) = self.skylight_rx.try_recv() {
+            sent.push((Actor::SkylightWatcher, Message::Skylight(request)));
         }
         if let Some(rx) = &mut self.startup_rx
             && rx.try_recv() == Err(TryRecvError::Disconnected)
@@ -329,6 +333,22 @@ impl Glide {
             },
             (Actor::Dock, Message::Notification(Notification::MissionControl(open))) => {
                 self.sm_tx.send(space_manager::Event::ExposeActive(open));
+            }
+            (
+                Actor::SkylightWatcher,
+                Message::Skylight(window_server::SkylightRequest::TrackWindow(wsid, wid, _)),
+            ) => {
+                self.skylight_windows.insert(wsid, wid);
+                mac.borrow_mut().track_skylight_window(wsid);
+                self.ws_tx.send(window_server::Event::SkylightWindowTracked(wsid, wid));
+            }
+            (
+                Actor::SkylightWatcher,
+                Message::Notification(Notification::SkylightVisible(wsid)),
+            ) => {
+                if let Some(&wid) = self.skylight_windows.get(&wsid) {
+                    self.ws_tx.send(window_server::Event::SkylightWindowVisible(wsid, wid));
+                }
             }
             (actor, _) => unreachable!("message delivered to the wrong actor: {actor:?}"),
         }
